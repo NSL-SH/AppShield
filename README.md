@@ -6,7 +6,8 @@ once AppShield has authenticated it, and the app is told who the user is through
 forward-auth headers.
 
 - **Sign-in:** single sign-on with any OpenID Connect provider (Keycloak, Authentik, Authelia,
-  Dex, Zitadel, Google, …) or a single username/password.
+  Dex, Zitadel, Google, …) or a single username/password. The password can also serve as SSO's
+  fallback, and a gate with nothing configured generates one rather than running open.
 - **Identity:** the user's name, email and groups reach the backend as `Remote-User` & co, with
   an optional signed assertion.
 - **Machine access:** an optional OAuth 2.1 authorization server for API and MCP clients on one
@@ -86,12 +87,44 @@ invisible to it.
 |---|---|---|
 | `OIDC_ISSUER_URL` (+ client id/secret, `PUBLIC_URL`) | OIDC, your own client | Redirected to your provider |
 | `OIDC_REGISTRAR_URL` | OIDC, registrar-issued client | Redirected to the registrar's provider |
-| `USER` + `PASSWORD` | Password | The login form at `/AppShield/login` |
-| nothing | None (warns at boot) | Proxied straight through |
+| OIDC + `PASSWORD` | OIDC, with a break-glass password | SSO. The password is accepted only while SSO is unavailable. |
+| `PASSWORD` (`USER` defaults to `admin`) | Password | The login form at `/AppShield/login` |
+| nothing | Password, **generated** | The login form. The password is created in `/data/password` and printed in the gate's log at every boot. |
+| `AUTH_MODE=none` | None | Proxied straight through |
 
 OIDC wins over a password. Setting both OIDC sources at once refuses to boot, as does an
-incomplete OIDC configuration. Every setting is listed in
-[docs/configuration.md](docs/configuration.md).
+incomplete OIDC configuration. **A gate never runs open by accident:** with nothing configured it
+generates a password, and running without authentication takes an explicit `AUTH_MODE=none`.
+Every setting is listed in [docs/configuration.md](docs/configuration.md).
+
+### When SSO is down: the fallback password
+
+Give an OIDC gate a `PASSWORD` as well and it becomes a break-glass key. While the provider (or
+the registrar) answers, the password is refused and the form isn't even shown, so it is never a
+second way in day to day. While sign-in is unavailable, the "Sign-in is starting up" page offers
+**Sign in with the app password**:
+
+- A fallback session lasts `FALLBACK_SESSION_HOURS` (12 by default), not the normal 30 days.
+- It identifies as `USER` with `X-AppShield-Method: password`.
+- `OIDC_REQUIRED_GROUPS` does not apply to it, so treat the password as an admin credential.
+
+People who were already signed in are unaffected by an outage: the gate does not contact the
+provider on each request.
+
+### SSO supplied by the platform
+
+A compose file that is meant to run on more than one platform should not hardcode SSO. It should
+take it from the environment:
+
+```yaml
+      OIDC_REGISTRAR_URL: "${OIDC_REGISTRAR_URL:-}"   # set by the platform when it offers SSO
+      PASSWORD: "${APP_PASSWORD:-}"                   # fallback, or the only login without SSO
+```
+
+- **Where the platform sets the variable** (a Yundera box sets it in Maison's system env), the app
+  gets SSO, with the password as its fallback.
+- **Where it doesn't** (plain CasaOS, a box with no auth stack), the same file yields a
+  password-protected app. With no password either, the gate generates one.
 
 ## Running behind a proxy
 

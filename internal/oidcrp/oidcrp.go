@@ -431,6 +431,21 @@ func (c *Client) opAlive(ctx context.Context, reg *registration) bool {
 	return true
 }
 
+// Available implements authn.SSOStatus: whether a login started now could
+// reach the OP. It registers if needed and probes the OP, both of which are
+// cached for a few seconds, so calling it per login attempt is cheap.
+func (c *Client) Available(r *http.Request) bool {
+	reg, err := c.ensure(r.Context(), authn.PublicOrigin(r))
+	if err != nil {
+		return false
+	}
+	if !c.opAlive(r.Context(), reg) {
+		c.forget(reg)
+		return false
+	}
+	return true
+}
+
 // forget drops a registration whose OP stopped answering, so the next login
 // registers and discovers afresh — the OP may come back with new state, and
 // the registrar may now have a setup link to give. The registrar is idempotent,
@@ -455,12 +470,23 @@ func (c *Client) unavailable(w http.ResponseWriter, r *http.Request, retry strin
 	setup := c.setupURL
 	c.regMu.Unlock()
 
+	// With a fallback password the page offers it, back to where the login
+	// was headed: the original target for a login, the retry for a callback.
+	password := ""
+	if c.cfg.PasswordFallback {
+		target := retry
+		if target == r.URL.RequestURI() {
+			target = authn.SafeRedirect(r, r.URL.Query().Get("redirect"))
+		}
+		password = routes.Login + "?redirect=" + url.QueryEscape(target)
+	}
+
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
 	h.Set("Retry-After", fmt.Sprint(retryAfterSeconds))
 	w.WriteHeader(http.StatusServiceUnavailable)
-	if err := unavailablePage.Execute(w, struct{ SetupURL, RetryURL string }{setup, retry}); err != nil {
+	if err := unavailablePage.Execute(w, struct{ SetupURL, RetryURL, PasswordURL string }{setup, retry, password}); err != nil {
 		log.Printf("[oidc] rendering the unavailable page: %v", err)
 	}
 }

@@ -5,11 +5,14 @@
 package config
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -70,12 +73,19 @@ type Config struct {
 	MaxBodyBytes     int64 // 0 = unlimited
 
 	// Authentication
-	Mode            AuthMode
-	Username        string
-	Password        string
-	PasswordHash    string // sha256(PASSWORD + USERNAME), as 2.x computed it
-	SessionDuration time.Duration
-	SessionsFile    string
+	Mode         AuthMode
+	Username     string
+	Password     string
+	PasswordHash string // sha256(PASSWORD + USERNAME), as 2.x computed it
+	// PasswordFile is set when no authentication was configured and AUTH_MODE
+	// is not "none": EnsurePassword then loads or generates the password there.
+	PasswordFile string
+	// PasswordFallback: OIDC is on and a password is set too. The password is
+	// a break-glass key, accepted only while SSO is unavailable.
+	PasswordFallback        bool
+	FallbackSessionDuration time.Duration
+	SessionDuration         time.Duration
+	SessionsFile            string
 
 	// OIDC relying party
 	OIDCSource           OIDCSource // set only when Mode == AuthOIDC
@@ -166,9 +176,28 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 
 	// --- credentials ---
 	c.Username = getenv("USER")
-	c.Password = getenv("PASSWORD")
-	sum := sha256.Sum256([]byte(c.Password + c.Username))
-	c.PasswordHash = hex.EncodeToString(sum[:])
+	// PASSWORD is taken verbatim, as it always was: trimming it would change
+	// the session binding and log everybody out. PASSWORD_FILE is trimmed,
+	// since files end in a newline.
+	pw := getenv("PASSWORD")
+	if strings.TrimSpace(getenv("PASSWORD_FILE")) != "" {
+		if pw, err = secret(getenv, "PASSWORD"); err != nil {
+			return nil, nil, err
+		}
+	}
+	if pw != "" && c.Username == "" {
+		c.Username = "admin"
+	}
+	c.SetPassword(pw)
+	authMode := strings.ToLower(strings.TrimSpace(getenv("AUTH_MODE")))
+	if authMode != "" && authMode != "none" {
+		return nil, nil, fmt.Errorf("AUTH_MODE %q is not valid: the only value is \"none\" (leave it unset otherwise)", authMode)
+	}
+	fbHours, err := positiveFloat(getenv("FALLBACK_SESSION_HOURS"), 12)
+	if err != nil {
+		return nil, nil, fmt.Errorf("FALLBACK_SESSION_HOURS: %w", err)
+	}
+	c.FallbackSessionDuration = time.Duration(fbHours * float64(time.Hour))
 
 	hours, err := positiveFloat(getenv("SESSION_DURATION_HOURS"), 720)
 	if err != nil {
@@ -282,13 +311,17 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		if err := c.validateStatic(); err != nil {
 			return nil, warns, err
 		}
-	case c.Username != "" && c.Password != "":
+	case c.Password != "":
 		c.Mode = AuthCredentials
 	default:
 		c.Mode = AuthNone
 	}
-	if c.Mode == AuthOIDC && c.Username != "" && c.Password != "" {
-		warns = append(warns, "USER/PASSWORD are ignored: OIDC is enabled")
+	if c.Mode == AuthOIDC && c.Password != "" {
+		c.PasswordFallback = true
+	}
+	if authMode == "none" && (c.Mode != AuthNone || c.OAuthEnabled) {
+		return nil, warns, fmt.Errorf("AUTH_MODE=none contradicts the authentication that is configured " +
+			"(OIDC, PASSWORD or OAUTH_RESOURCE); remove one or the other")
 	}
 	if c.Mode != AuthOIDC && (c.ClientID != "" || c.ClientSecret != "") {
 		warns = append(warns, "OIDC_CLIENT_ID/OIDC_CLIENT_SECRET are set but OIDC_ISSUER_URL is not — OIDC is off")
@@ -356,11 +389,57 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		warns = append(warns, "OIDC_REQUIRED_GROUPS is set but OIDC_SCOPES does not request \"groups\"; "+
 			"unless your provider sends the groups claim anyway, every login will be refused")
 	}
-	if c.Mode == AuthNone && !c.OAuthEnabled {
-		warns = append(warns, "no authentication configured — every request will be proxied straight through")
+	// Fail closed. A gate with nothing configured used to proxy everything,
+	// which is how a store app installed where its platform provides no SSO
+	// (the OIDC_REGISTRAR_URL it interpolates comes out empty) would have
+	// ended up on the internet unprotected. It now gets a generated password
+	// instead; running open takes an explicit AUTH_MODE=none.
+	if c.Mode == AuthNone {
+		if authMode == "none" {
+			warns = append(warns, "AUTH_MODE=none: no authentication — every request is proxied straight through")
+		} else {
+			c.Mode = AuthCredentials
+			if c.Username == "" {
+				c.Username = "admin"
+			}
+			c.PasswordFile = filepath.Join(filepath.Dir(c.SessionsFile), "password")
+		}
 	}
 
 	return c, warns, nil
+}
+
+// SetPassword sets the password and the session binding derived from it.
+func (c *Config) SetPassword(pw string) {
+	c.Password = pw
+	sum := sha256.Sum256([]byte(c.Password + c.Username))
+	c.PasswordHash = hex.EncodeToString(sum[:])
+}
+
+// EnsurePassword loads the generated password from PasswordFile, creating it
+// on first boot. It does nothing unless Load decided a password must be
+// generated. It returns true when the password was created just now.
+func (c *Config) EnsurePassword() (bool, error) {
+	if c.PasswordFile == "" {
+		return false, nil
+	}
+	if raw, err := readFile(c.PasswordFile); err == nil {
+		if pw := strings.TrimSpace(string(raw)); pw != "" {
+			c.SetPassword(pw)
+			return false, nil
+		}
+	}
+	b := make([]byte, 18)
+	if _, err := rand.Read(b); err != nil {
+		return false, err
+	}
+	pw := base64.RawURLEncoding.EncodeToString(b)
+	if err := writeFile(c.PasswordFile, []byte(pw+"\n")); err != nil {
+		return false, fmt.Errorf("storing the generated password in %s: %w (mount a writable /data, "+
+			"or set PASSWORD)", c.PasswordFile, err)
+	}
+	c.SetPassword(pw)
+	return true, nil
 }
 
 // validateStatic checks a bring-your-own-client configuration is complete.
@@ -390,8 +469,11 @@ func (c *Config) validateStatic() error {
 
 // --- parsing helpers ---
 
-// readFile is swapped out by tests.
-var readFile = os.ReadFile
+// readFile and writeFile are swapped out by tests.
+var (
+	readFile  = os.ReadFile
+	writeFile = func(name string, data []byte) error { return os.WriteFile(name, data, 0o600) }
+)
 
 // secret reads KEY, or the file named by KEY_FILE (the Docker secrets
 // convention). Setting both is ambiguous and refused.

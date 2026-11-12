@@ -90,9 +90,12 @@ func TestOIDCModeRedirectsToSSO(t *testing.T) {
 }
 
 func TestNoAuthConfiguredReturns401(t *testing.T) {
-	g := newGate(t, nil)
+	g := newGate(t, map[string]string{"AUTH_MODE": "none"})
+	g.Cfg.Mode = config.AuthNone // what an explicit AUTH_MODE=none yields
 	rec := httptest.NewRecorder()
-	g.Authenticate(rec, httptest.NewRequest("GET", "/x", nil), false)
+	if _, ok := g.Authenticate(rec, httptest.NewRequest("GET", "/x", nil), false); ok {
+		t.Fatal("authenticated with no auth configured")
+	}
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("status = %d, want 401", rec.Code)
 	}

@@ -148,6 +148,10 @@
 
         <p>The sign-in service is not answering yet. This page will retry automatically.</p>
 {{end}}
+{{if .PasswordURL}}
+        <p class="note">Can't wait? This app also has a password for when sign-in is down.</p>
+        <a class="button" href="{{.PasswordURL}}">Sign in with the app password</a>
+{{end}}
         <div class="footer">
             <span class="mark">
                 <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1.5 20 4.5 V11 C20 16.6 16.4 20.7 12 22.5 C7.6 20.7 4 16.6 4 11 V4.5 Z"/></svg>

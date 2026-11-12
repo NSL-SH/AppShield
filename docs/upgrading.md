@@ -1,5 +1,17 @@
 # Upgrading
 
+## 4.0 → 4.1
+
+- **A gate with no authentication no longer runs open.** It generates a password into
+  `/data/password` and logs it. Set `AUTH_MODE=none` to keep an intentionally open gate open.
+  If `/data` is not writable, the gate refuses to start and says so.
+- **OIDC + `PASSWORD` is now a fallback instead of a warning.** In 4.0 a password next to OIDC was
+  ignored. Now it is accepted while SSO is unavailable, for sessions of `FALLBACK_SESSION_HOURS`.
+  Remove `PASSWORD` from an OIDC gate if you do not want a break-glass key.
+- `PASSWORD` alone is enough; `USER` defaults to `admin`. `PASSWORD_FILE` is new.
+- The login form now shows its "invalid username or password" message. It never did before,
+  because of a parameter mismatch.
+
 ## 3.x → 4.0
 
 Most deployments need **no change**. A 3.x compose file that uses `OIDC_REGISTRAR_URL` or

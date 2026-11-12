@@ -28,7 +28,7 @@ import (
 )
 
 // version is stamped at build time with -ldflags "-X main.version=...".
-var version = "4.0.0-dev"
+var version = "4.1.0-dev"
 
 // sessionSweep reclaims memory held by sessions nobody returns for. Lookups
 // also expire lazily, so this is housekeeping rather than enforcement.
@@ -54,7 +54,24 @@ func run() error {
 		return err
 	}
 
+	generated, err := cfg.EnsurePassword()
+	if err != nil {
+		return err
+	}
+
 	banner(cfg)
+	if cfg.PasswordFile != "" {
+		// Printed on every boot, not only the first: docker logs are where an
+		// operator on a platform with no SSO will look for it, possibly weeks
+		// later. Reading them already takes root on the host.
+		verb := "using the"
+		if generated {
+			verb = "generated a"
+		}
+		log.Printf("no authentication configured: %s password for user %q, stored in %s: %s",
+			verb, cfg.Username, cfg.PasswordFile, cfg.Password)
+		log.Print("set PASSWORD (or OIDC) to choose your own, or AUTH_MODE=none to run without authentication")
+	}
 
 	sessions := session.Open(cfg.SessionsFile, time.Now)
 	defer func() {
@@ -80,6 +97,7 @@ func run() error {
 		rp.RegisterRoutes(gateMux)
 		// Lets logout end the IdP session too, not just the local one.
 		gate.Logout = rp
+		gate.SSO = rp
 	}
 
 	var brokerHandler http.Handler
@@ -202,6 +220,9 @@ func banner(c *config.Config) {
 			}
 		}
 		log.Printf("  scopes          %v", c.Scopes)
+		if c.PasswordFallback {
+			log.Printf("  password        fallback while SSO is unavailable (user %q, sessions %s)", c.Username, c.FallbackSessionDuration)
+		}
 		if len(c.RequiredGroups) > 0 {
 			log.Printf("  required groups %v", c.RequiredGroups)
 		}

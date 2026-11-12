@@ -40,12 +40,19 @@ type Logouter interface {
 	EndSessionURL(r *http.Request, sess *session.Session) string
 }
 
+// SSOStatus reports whether single sign-on can complete right now. With
+// PasswordFallback, it is what decides whether the password is accepted.
+type SSOStatus interface {
+	Available(r *http.Request) bool
+}
+
 type Deps struct {
 	Cfg      *config.Config
 	Sessions *session.Store
 	Prop     *identity.Propagator
 	Bearer   BearerVerifier
 	Logout   Logouter
+	SSO      SSOStatus
 }
 
 type Gate struct {
@@ -203,11 +210,24 @@ func (g *Gate) forbidden(w http.ResponseWriter) {
 
 // --- routes --------------------------------------------------------------
 
+// passwordAccepted reports whether the password form may be used for this
+// request: always in password mode; with OIDC, only as the break-glass
+// fallback while SSO cannot complete.
+func (g *Gate) passwordAccepted(r *http.Request) bool {
+	switch g.Cfg.Mode {
+	case config.AuthCredentials:
+		return true
+	case config.AuthOIDC:
+		return g.Cfg.PasswordFallback && g.SSO != nil && !g.SSO.Available(r)
+	}
+	return false
+}
+
 // handleLoginPage serves GET /AppShield/login, the password form.
 func (g *Gate) handleLoginPage(w http.ResponseWriter, r *http.Request) {
-	// With OIDC configured there is no local login form; bounce straight
-	// into the SSO flow so a stale bookmark still works.
-	if g.Cfg.Mode == config.AuthOIDC {
+	// With OIDC configured the form only exists as the fallback; otherwise
+	// bounce straight into the SSO flow so a stale bookmark still works.
+	if g.Cfg.Mode == config.AuthOIDC && !g.passwordAccepted(r) {
 		redirectTo(w, r, routes.SSOLogin)
 		return
 	}
@@ -234,23 +254,36 @@ func (g *Gate) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	user := r.PostFormValue("username")
 	pass := r.PostFormValue("password")
+	redirect := safeRedirect(r, r.PostFormValue("redirect"))
+
+	// SSO came back while the form was open: send the user through it
+	// rather than checking a password that is no longer accepted.
+	if g.Cfg.Mode == config.AuthOIDC && !g.passwordAccepted(r) {
+		http.Redirect(w, r, routes.SSOLogin+"?redirect="+url.QueryEscape(redirect), http.StatusFound)
+		return
+	}
 
 	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(g.Cfg.Username)) == 1
 	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(g.Cfg.Password)) == 1
-	if !userOK || !passOK || g.Cfg.Mode != config.AuthCredentials {
+	if !userOK || !passOK || g.Cfg.Password == "" || !g.passwordAccepted(r) {
 		// Constant floor on the response time, so a wrong username and a wrong
 		// password are indistinguishable and serial guessing is slow.
 		if d := failedLoginDelay - time.Since(started); d > 0 {
 			time.Sleep(d)
 		}
 		log.Printf("[auth] failed login for %q", user)
-		http.Redirect(w, r, routes.Login+"?error=1&redirect="+
-			url.QueryEscape(safeRedirect(r, r.PostFormValue("redirect"))), http.StatusFound)
+		http.Redirect(w, r, routes.Login+"?error=1&redirect="+url.QueryEscape(redirect), http.StatusFound)
 		return
 	}
 
+	// A break-glass session is short-lived: it exists because SSO was down,
+	// and should not outlast the outage by a month.
+	ttl := g.Cfg.SessionDuration
+	if g.Cfg.Mode == config.AuthOIDC {
+		ttl = g.Cfg.FallbackSessionDuration
+	}
 	sess := &session.Session{
-		Expires:      g.Sessions.NewExpiry(g.Cfg.SessionDuration),
+		Expires:      g.Sessions.NewExpiry(ttl),
 		PasswordHash: g.Cfg.PasswordHash,
 	}
 	id, err := g.Sessions.Create(sess)
@@ -258,12 +291,16 @@ func (g *Gate) handleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-	http.SetCookie(w, g.cookie(r, id, g.Cfg.SessionDuration))
-	log.Printf("[auth] login ok for %q", user)
+	http.SetCookie(w, g.cookie(r, id, ttl))
+	if g.Cfg.Mode == config.AuthOIDC {
+		log.Printf("[auth] fallback password login for %q while SSO is unavailable (session %s)", user, ttl)
+	} else {
+		log.Printf("[auth] login ok for %q", user)
+	}
 
 	// 2.x passed this straight to res.redirect with no validation, which made
 	// the login form an open redirect.
-	http.Redirect(w, r, safeRedirect(r, r.PostFormValue("redirect")), http.StatusFound)
+	http.Redirect(w, r, redirect, http.StatusFound)
 }
 
 func (g *Gate) handleLogout(w http.ResponseWriter, r *http.Request) {

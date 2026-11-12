@@ -1,0 +1,96 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAuthModeValidation(t *testing.T) {
+	if _, _, err := Load(env(base(map[string]string{"AUTH_MODE": "open"})), "myapp"); err == nil {
+		t.Error("an unknown AUTH_MODE must be refused")
+	}
+	for name, extra := range map[string]map[string]string{
+		"with oidc":     {"OIDC_REGISTRAR_URL": "http://reg:9092"},
+		"with password": {"PASSWORD": "pw"},
+	} {
+		extra["AUTH_MODE"] = "none"
+		_, _, err := Load(env(base(extra)), "myapp")
+		if err == nil || !strings.Contains(err.Error(), "contradicts") {
+			t.Errorf("%s: err = %v, want a contradiction", name, err)
+		}
+	}
+	c, warns := load(t, base(map[string]string{"AUTH_MODE": "None"}))
+	if c.Mode != AuthNone || c.PasswordFile != "" || !hasWarn(warns, "AUTH_MODE=none") {
+		t.Errorf("explicit none: Mode=%q PasswordFile=%q warns=%v", c.Mode, c.PasswordFile, warns)
+	}
+}
+
+// A store compose interpolates OIDC_REGISTRAR_URL from the platform. Where the
+// platform has no SSO it comes out empty, and the gate must close, not open.
+func TestEmptyRegistrarURLFailsClosed(t *testing.T) {
+	c, _ := load(t, base(map[string]string{"OIDC_REGISTRAR_URL": "", "SESSIONS_FILE": "/srv/x/sessions.json"}))
+	if c.Mode != AuthCredentials || c.PasswordFile != "/srv/x/password" {
+		t.Errorf("Mode=%q PasswordFile=%q, want a generated password next to the sessions", c.Mode, c.PasswordFile)
+	}
+}
+
+func TestEnsurePasswordGeneratesOnceAndReuses(t *testing.T) {
+	dir := t.TempDir()
+	c, _ := load(t, base(map[string]string{"SESSIONS_FILE": filepath.Join(dir, "sessions.json")}))
+
+	created, err := c.EnsurePassword()
+	if err != nil || !created {
+		t.Fatalf("first boot: created=%v err=%v", created, err)
+	}
+	first := c.Password
+	if len(first) < 20 || c.PasswordHash == "" {
+		t.Fatalf("password %q is too weak or unbound", first)
+	}
+	if fi, err := os.Stat(c.PasswordFile); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Errorf("password file mode = %v (%v), want 0600", fi.Mode().Perm(), err)
+	}
+
+	c2, _ := load(t, base(map[string]string{"SESSIONS_FILE": filepath.Join(dir, "sessions.json")}))
+	created, err = c2.EnsurePassword()
+	if err != nil || created || c2.Password != first || c2.PasswordHash != c.PasswordHash {
+		t.Errorf("second boot: created=%v err=%v same=%v — the password must survive a restart", created, err, c2.Password == first)
+	}
+
+	// Nothing to do when a password was configured.
+	c3, _ := load(t, base(map[string]string{"PASSWORD": "pw"}))
+	if created, err := c3.EnsurePassword(); created || err != nil || c3.Password != "pw" {
+		t.Errorf("configured password: created=%v err=%v pw=%q", created, err, c3.Password)
+	}
+}
+
+func TestEnsurePasswordUnwritable(t *testing.T) {
+	c, _ := load(t, base(map[string]string{"SESSIONS_FILE": "/nonexistent-dir/sessions.json"}))
+	if _, err := c.EnsurePassword(); err == nil || !strings.Contains(err.Error(), "set PASSWORD") {
+		t.Errorf("err = %v, want a refusal that says how to fix it", err)
+	}
+}
+
+func TestPasswordFileAndUserDefault(t *testing.T) {
+	old := readFile
+	t.Cleanup(func() { readFile = old })
+	readFile = func(string) ([]byte, error) { return []byte("from-file\n"), nil }
+
+	c, _ := load(t, base(map[string]string{"PASSWORD_FILE": "/run/secrets/pw"}))
+	if c.Mode != AuthCredentials || c.Password != "from-file" || c.Username != "admin" {
+		t.Errorf("Mode=%q Password=%q Username=%q", c.Mode, c.Password, c.Username)
+	}
+	// PASSWORD itself is verbatim: trimming it would log every session out.
+	c, _ = load(t, base(map[string]string{"PASSWORD": " spaced "}))
+	if c.Password != " spaced " {
+		t.Errorf("PASSWORD = %q, want it untouched", c.Password)
+	}
+	c, _ = load(t, base(map[string]string{
+		"OIDC_REGISTRAR_URL": "http://reg:9092", "PASSWORD": "pw", "FALLBACK_SESSION_HOURS": "2",
+	}))
+	if c.FallbackSessionDuration != 2*time.Hour {
+		t.Errorf("FallbackSessionDuration = %s", c.FallbackSessionDuration)
+	}
+}

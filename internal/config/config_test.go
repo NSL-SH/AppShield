@@ -81,8 +81,9 @@ func TestDefaults(t *testing.T) {
 	if c.OAuthScope != "access" || c.OAuthDataDir != "/data/oauth" {
 		t.Errorf("OAuth defaults wrong: %q %q", c.OAuthScope, c.OAuthDataDir)
 	}
-	if c.Mode != AuthNone {
-		t.Errorf("Mode = %q, want none", c.Mode)
+	// Nothing configured no longer means open: a password is generated.
+	if c.Mode != AuthCredentials || c.PasswordFile != "/data/password" || c.Username != "admin" {
+		t.Errorf("Mode = %q PasswordFile = %q Username = %q, want a generated password", c.Mode, c.PasswordFile, c.Username)
 	}
 }
 
@@ -92,12 +93,13 @@ func TestModeDerivation(t *testing.T) {
 		kv   map[string]string
 		want AuthMode
 	}{
-		{"nothing", nil, AuthNone},
-		{"user only", map[string]string{"USER": "admin"}, AuthNone},
-		{"password only", map[string]string{"PASSWORD": "pw"}, AuthNone},
+		{"nothing", nil, AuthCredentials},                                  // generated password
+		{"user only", map[string]string{"USER": "admin"}, AuthCredentials}, // generated password
+		{"password only", map[string]string{"PASSWORD": "pw"}, AuthCredentials},
+		{"explicit none", map[string]string{"AUTH_MODE": "none"}, AuthNone},
 		{"credentials", map[string]string{"USER": "admin", "PASSWORD": "pw"}, AuthCredentials},
 		{"oidc", map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"}, AuthOIDC},
-		// OIDC wins outright — it does not compose with USER/PASSWORD.
+		// OIDC wins; the password becomes its fallback (TestOIDCWithPasswordIsTheFallback).
 		{"oidc beats credentials", map[string]string{
 			"OIDC_REGISTRAR_URL": "http://reg:9092", "USER": "admin", "PASSWORD": "pw",
 		}, AuthOIDC},
@@ -112,12 +114,19 @@ func TestModeDerivation(t *testing.T) {
 	}
 }
 
-func TestOIDCCredentialsCollisionWarns(t *testing.T) {
-	_, warns := load(t, base(map[string]string{
+func TestOIDCWithPasswordIsTheFallback(t *testing.T) {
+	c, _ := load(t, base(map[string]string{
 		"OIDC_REGISTRAR_URL": "http://reg:9092", "USER": "admin", "PASSWORD": "pw",
 	}))
-	if !hasWarn(warns, "USER/PASSWORD are ignored") {
-		t.Errorf("expected a warning about ignored credentials, got %v", warns)
+	if c.Mode != AuthOIDC || !c.PasswordFallback {
+		t.Errorf("Mode = %q PasswordFallback = %v, want OIDC with the password as fallback", c.Mode, c.PasswordFallback)
+	}
+	if c.FallbackSessionDuration != 12*time.Hour {
+		t.Errorf("FallbackSessionDuration = %s, want 12h", c.FallbackSessionDuration)
+	}
+	c, _ = load(t, base(map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"}))
+	if c.PasswordFallback || c.PasswordFile != "" {
+		t.Error("OIDC alone must neither fall back nor generate a password")
 	}
 }
 

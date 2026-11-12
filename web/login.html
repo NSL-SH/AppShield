@@ -207,7 +207,7 @@
     <script>
         // Check for error parameter in URL
         const urlParams = new URLSearchParams(window.location.search);
-        if (urlParams.get('error') === 'invalid') {
+        if (urlParams.has('error')) {
             document.getElementById('errorMessage').classList.add('show');
         }
 

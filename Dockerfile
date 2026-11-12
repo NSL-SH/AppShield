@@ -17,7 +17,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY web ./web
 
-ARG VERSION=4.0.0-dev
+ARG VERSION=4.1.0-dev
 # -s -w drop the symbol table and DWARF; the binary is not debugged in place.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \

@@ -22,11 +22,14 @@ stopping it.
 | `REDIRECT_HOST_SUFFIXES` | — | Registrar mode only: the guess sent before the registrar answers |
 | `TRUSTED_PROXIES` | `private` | Peers whose `X-Forwarded-*` headers are believed. Accepts CIDRs, IPs, `private` (loopback, RFC 1918, ULA, link-local), `none` or `*`, comma-separated. See README "Running behind a proxy". |
 
-## Password mode
+## Password
 
 | Variable | Default | Notes |
 |---|---|---|
-| `USER`, `PASSWORD` | — | Both set → password mode, unless OIDC is configured, in which case they are ignored with a warning |
+| `PASSWORD` / `PASSWORD_FILE` | — | Without OIDC: password mode. With OIDC: the break-glass fallback, accepted only while SSO is unavailable. `PASSWORD` is used verbatim; the `_FILE` form is trimmed. |
+| `USER` | `admin` | The username for the password |
+| `FALLBACK_SESSION_HOURS` | `12` | Lifetime of a session opened with the fallback password |
+| `AUTH_MODE` | — | `none` runs without authentication. Unset, a gate with neither OIDC nor `PASSWORD` **generates** a password into `password` next to `SESSIONS_FILE` (`/data/password`), keeps it across restarts, and logs it at every boot. `AUTH_MODE=none` combined with any authentication refuses to boot. |
 
 ## OIDC: your own client
 
