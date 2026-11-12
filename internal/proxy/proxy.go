@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/yundera/appshield/internal/config"
+	"github.com/yundera/appshield/internal/forwarded"
 )
 
 // Proxy forwards to a single upstream.
@@ -25,6 +26,7 @@ type Proxy struct {
 	upstream   string // host:port, as configured — never a resolved IP
 	listenPort string
 	debug      bool
+	trust      *forwarded.Trust
 }
 
 // New builds the reverse proxy from config.
@@ -36,6 +38,7 @@ func New(cfg *config.Config) *Proxy {
 		upstream:   upstream,
 		listenPort: strconv.Itoa(cfg.ListenPort),
 		debug:      cfg.Debug,
+		trust:      cfg.TrustedProxies,
 	}
 
 	dialer := &net.Dialer{
@@ -82,11 +85,17 @@ func New(cfg *config.Config) *Proxy {
 			// port-stripped.
 			r.Out.Host = hostOnly(r.In.Host)
 
+			// The router has already dropped forwarding headers that did not
+			// come from a trusted proxy, so what is left here is either the
+			// proxy's word or nothing — never a client's.
 			fwd := forwardedFor(r.In)
 			r.Out.Header.Set("X-Forwarded-For", fwd)
-			r.Out.Header.Set("X-Real-IP", clientIP(r.In))
+			r.Out.Header.Set("X-Real-IP", p.realIP(r.In))
 			r.Out.Header.Set("X-Forwarded-Proto", scheme(r.In))
-			r.Out.Header.Set("X-Forwarded-Host", hostOnly(r.In.Host))
+			// The same public host the gate itself uses for redirects and
+			// cookies (authn.PublicOrigin). Before 4.0 this was always the
+			// Host header, so the gate and the backend could disagree.
+			r.Out.Header.Set("X-Forwarded-Host", PublicHost(r.In))
 			r.Out.Header.Set("X-Forwarded-Port", p.listenPort)
 		},
 		ModifyResponse: p.rewriteLocation,
@@ -172,6 +181,27 @@ func hostOnly(h string) string {
 	return h
 }
 
+// PublicHost is the externally visible host: the trusted proxy's
+// X-Forwarded-Host, else the Host header. Lowercased, port stripped.
+func PublicHost(r *http.Request) string {
+	if h := r.Header.Get("X-Forwarded-Host"); h != "" {
+		// A chain of proxies may have appended; the first is the client-facing one.
+		if i := strings.IndexByte(h, ','); i >= 0 {
+			h = h[:i]
+		}
+		return hostOnly(h)
+	}
+	return hostOnly(r.Host)
+}
+
+// realIP is the client address behind any trusted proxies.
+func (p *Proxy) realIP(r *http.Request) string {
+	if p.trust == nil {
+		return clientIP(r)
+	}
+	return p.trust.ClientIP(r)
+}
+
 func clientIP(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
@@ -189,9 +219,9 @@ func forwardedFor(r *http.Request) string {
 	return ip
 }
 
-// scheme reports the externally visible scheme. The gate always runs behind
-// Caddy in a PCS deployment, so an inbound X-Forwarded-Proto is authoritative;
-// falling back to the connection is only right for a direct plain-HTTP gate.
+// scheme reports the externally visible scheme. An inbound X-Forwarded-Proto
+// is authoritative because the router only lets one through from a trusted
+// proxy; otherwise the connection itself decides.
 func scheme(r *http.Request) string {
 	if p := r.Header.Get("X-Forwarded-Proto"); p != "" {
 		// Take the first value: a chain of proxies may have appended.

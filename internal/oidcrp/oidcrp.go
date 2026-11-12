@@ -1,10 +1,18 @@
-// Package oidcrp is the OIDC relying party: the SSO login that 43 of the 45
-// production deployments actually use.
+// Package oidcrp is the OIDC relying party: the gate's SSO login.
 //
-// The gate does not hold static client credentials. On the first login it
-// registers itself with the registrar, which answers with a client_id,
-// client_secret and issuer. Registration is lazy because the redirect URI has
-// to be derived from the public Host, which only a real request carries.
+// The client credentials come from one of two sources (config.OIDCSource):
+//
+//   - static: the operator registered a client at their identity provider and
+//     passed OIDC_ISSUER_URL / OIDC_CLIENT_ID / OIDC_CLIENT_SECRET. Works with
+//     any OpenID Connect provider.
+//   - registrar: on the first login the gate registers itself with a registrar
+//     (Yundera's auth-registrar), which answers with a client_id, secret and
+//     issuer. Lazy because the redirect URI is derived from the public Host,
+//     which only a real request carries. The protocol is docs/registrar.md.
+//
+// Both end in the same registration record; everything after that — login,
+// callback, logout, back-channel logout — does not know which source it came
+// from.
 package oidcrp
 
 import (
@@ -29,14 +37,15 @@ import (
 	"github.com/yundera/appshield/internal/authn"
 	"github.com/yundera/appshield/internal/config"
 	"github.com/yundera/appshield/internal/proxy"
+	"github.com/yundera/appshield/internal/routes"
 	"github.com/yundera/appshield/internal/session"
 	"github.com/yundera/appshield/web"
 )
 
 const (
-	CallbackPath    = "/nhl-auth/oidc/callback"
-	PostLogoutPath  = "/nhl-auth/logged-out"
-	BackchannelPath = "/nhl-auth/backchannel-logout"
+	CallbackPath    = routes.SSOCallback
+	PostLogoutPath  = routes.LoggedOut
+	BackchannelPath = routes.SSOBackchannel
 
 	// flowTTL bounds how long a half-finished login may sit in memory.
 	flowTTL = 10 * time.Minute
@@ -214,7 +223,7 @@ func New(cfg *config.Config, sessions *session.Store, now func() time.Time) *Cli
 }
 
 func (c *Client) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /nhl-auth/oidc/login", c.handleLogin)
+	mux.HandleFunc("GET "+routes.SSOLogin, c.handleLogin)
 	mux.HandleFunc("GET "+CallbackPath, c.handleCallback)
 	mux.HandleFunc("POST "+BackchannelPath, c.handleBackchannelLogout)
 }
@@ -258,7 +267,16 @@ func (c *Client) ensure(ctx context.Context, publicOrigin string) (*registration
 	if !c.lastFailure.IsZero() && c.now().Sub(c.lastFailure) < failureBackoff {
 		return nil, fmt.Errorf("backing off after a failed registration: %w", c.lastErr)
 	}
-	reg, err := c.register(ctx, publicOrigin)
+	var reg *registration
+	var err error
+	if c.cfg.OIDCSource == config.OIDCStatic {
+		reg, err = c.discover(ctx, c.cfg.ClientID, c.cfg.ClientSecret, c.cfg.IssuerURL, c.cfg.InternalIssuerURL)
+		if err == nil {
+			log.Printf("[oidc] using client %s at %s", reg.clientID, reg.issuer)
+		}
+	} else {
+		reg, err = c.register(ctx, publicOrigin)
+	}
 	if err != nil {
 		c.lastFailure, c.lastErr = c.now(), err
 		return nil, err
@@ -320,34 +338,9 @@ func (c *Client) register(ctx context.Context, publicOrigin string) (*registrati
 	}
 	c.adoptRedirectURIs(callbacks)
 
-	// No fallback to the public path when the internal one fails: a silent
-	// detour is exactly what hid the round trip this exists to remove. The
-	// failure is not cached, so the next login retries.
-	backHTTP, err := c.backchannelClient(rr.IssuerURL, rr.InternalIssuerURL)
+	reg, err := c.discover(ctx, rr.ClientID, rr.ClientSecret, rr.IssuerURL, rr.InternalIssuerURL)
 	if err != nil {
 		return nil, err
-	}
-	// The provider keeps this client for its key set, so later JWKS refreshes
-	// follow it too.
-	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, backHTTP), rr.IssuerURL)
-	if err != nil {
-		return nil, fmt.Errorf("discovering %s: %w", rr.IssuerURL, err)
-	}
-	var meta struct {
-		EndSession string `json:"end_session_endpoint"`
-		JWKSURI    string `json:"jwks_uri"`
-	}
-	_ = provider.Claims(&meta)
-
-	reg := &registration{
-		clientID:     rr.ClientID,
-		clientSecret: rr.ClientSecret,
-		issuer:       rr.IssuerURL,
-		provider:     provider,
-		verifier:     provider.Verifier(&oidc.Config{ClientID: rr.ClientID}),
-		jwksURI:      meta.JWKSURI,
-		endSession:   meta.EndSession,
-		http:         backHTTP,
 	}
 	via := "the public issuer"
 	if rr.InternalIssuerURL != "" {
@@ -355,6 +348,41 @@ func (c *Client) register(ctx context.Context, publicOrigin string) (*registrati
 	}
 	log.Printf("[oidc] registered with %s as client %s (issuer %s, back-channel via %s)", c.cfg.RegistrarURL, rr.ClientID, rr.IssuerURL, via)
 	return reg, nil
+}
+
+// discover turns client credentials into a usable registration: it fetches the
+// issuer's discovery document over the back-channel and builds the verifier.
+// Shared by both credential sources.
+func (c *Client) discover(ctx context.Context, clientID, clientSecret, issuer, internalIssuer string) (*registration, error) {
+	// No fallback to the public path when the internal one fails: a silent
+	// detour is exactly what hid the round trip this exists to remove. The
+	// failure is not cached, so the next login retries.
+	backHTTP, err := c.backchannelClient(issuer, internalIssuer)
+	if err != nil {
+		return nil, err
+	}
+	// The provider keeps this client for its key set, so later JWKS refreshes
+	// follow it too.
+	provider, err := oidc.NewProvider(oidc.ClientContext(ctx, backHTTP), issuer)
+	if err != nil {
+		return nil, fmt.Errorf("discovering %s: %w", issuer, err)
+	}
+	var meta struct {
+		EndSession string `json:"end_session_endpoint"`
+		JWKSURI    string `json:"jwks_uri"`
+	}
+	_ = provider.Claims(&meta)
+
+	return &registration{
+		clientID:     clientID,
+		clientSecret: clientSecret,
+		issuer:       issuer,
+		provider:     provider,
+		verifier:     provider.Verifier(&oidc.Config{ClientID: clientID}),
+		jwksURI:      meta.JWKSURI,
+		endSession:   meta.EndSession,
+		http:         backHTTP,
+	}, nil
 }
 
 // validSetupURL keeps a registrar-supplied setup link only when it is an
@@ -417,7 +445,7 @@ func (c *Client) forget(reg *registration) {
 }
 
 // unavailable renders the sign-in-unavailable page. retry is where its refresh
-// goes; empty means this request again, which for /nhl-auth/oidc/login is the
+// goes; empty means this request again, which for the SSO login route is the
 // login itself. Never says why: upstream errors stay in the log.
 func (c *Client) unavailable(w http.ResponseWriter, r *http.Request, retry string) {
 	if retry == "" {
@@ -505,7 +533,7 @@ func (c *Client) oauth2Config(reg *registration, r *http.Request) *oauth2.Config
 		ClientSecret: reg.clientSecret,
 		Endpoint:     reg.provider.Endpoint(),
 		RedirectURL:  c.chosenOrigin(r) + CallbackPath,
-		Scopes:       []string{oidc.ScopeOpenID, "profile", "email", "groups"},
+		Scopes:       c.cfg.Scopes,
 	}
 }
 
@@ -592,7 +620,7 @@ func (c *Client) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	claims := claimsFrom(idToken)
+	claims := claimsFrom(idToken, c.cfg.UsernameClaim, c.cfg.GroupsClaim)
 
 	// Refuse before minting: leaving an unusable cookie behind would make
 	// every later request a 403 the user cannot clear.
@@ -638,31 +666,79 @@ func (c *Client) handleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
-// claimsFrom maps the ID token onto the session's claim record. `user` follows
-// preferred_username -> email -> sub so there is always something to show.
-func claimsFrom(idToken *oidc.IDToken) *session.Claims {
-	var raw struct {
-		PreferredUsername string   `json:"preferred_username"`
-		Email             string   `json:"email"`
-		Name              string   `json:"name"`
-		Groups            []string `json:"groups"`
-	}
-	_ = idToken.Claims(&raw)
+// claimsFrom maps the ID token onto the session's claim record.
+//
+// `user` is usernameClaim when configured and present, then
+// preferred_username -> email -> sub, so there is always something to show.
+// Groups come from groupsClaim, a dotted path into the token (Keycloak puts
+// realm roles at realm_access.roles), and may be an array or a single string.
+func claimsFrom(idToken *oidc.IDToken, usernameClaim, groupsClaim string) *session.Claims {
+	var all map[string]any
+	_ = idToken.Claims(&all)
 
-	user := raw.PreferredUsername
-	if user == "" {
-		user = raw.Email
+	user := ""
+	if usernameClaim != "" {
+		user = stringClaim(all, usernameClaim)
+	}
+	for _, k := range []string{"preferred_username", "email"} {
+		if user == "" {
+			user = stringClaim(all, k)
+		}
 	}
 	if user == "" {
 		user = idToken.Subject
 	}
+	if groupsClaim == "" {
+		groupsClaim = "groups"
+	}
 	return &session.Claims{
 		Sub:    idToken.Subject,
 		User:   user,
-		Email:  raw.Email,
-		Name:   raw.Name,
-		Groups: raw.Groups,
+		Email:  stringClaim(all, "email"),
+		Name:   stringClaim(all, "name"),
+		Groups: listClaim(all, groupsClaim),
 	}
+}
+
+// lookup walks a dotted claim path. A key that itself contains a dot (some
+// providers namespace claims as URLs) is tried whole first.
+func lookup(claims map[string]any, path string) any {
+	if v, ok := claims[path]; ok {
+		return v
+	}
+	head, rest, found := strings.Cut(path, ".")
+	if !found {
+		return nil
+	}
+	next, ok := claims[head].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return lookup(next, rest)
+}
+
+func stringClaim(claims map[string]any, path string) string {
+	s, _ := lookup(claims, path).(string)
+	return s
+}
+
+func listClaim(claims map[string]any, path string) []string {
+	switch v := lookup(claims, path).(type) {
+	case string:
+		if v == "" {
+			return nil
+		}
+		return []string{v}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, e := range v {
+			if s, ok := e.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }
 
 func (c *Client) groupsAllowed(groups []string) bool {

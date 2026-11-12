@@ -60,10 +60,13 @@ func TestGateRoutesOutrankBypassRules(t *testing.T) {
 
 	for path, want := range map[string]Kind{
 		"/health":              KindHealth,
-		"/login":               KindLogin,
-		"/login/":              KindLogin,
-		"/nhl-auth/check":      KindNhlAuth,
-		"/nhl-auth/oidc/login": KindNhlAuth,
+		"/AppShield/login":     KindGate,
+		"/AppShield/sso/login": KindGate,
+		"/AppShield/anything":  KindGate, // the whole namespace is reserved
+		"/AppShield/oidc/auth": KindGate, // broker off: still reserved, not proxied
+		"/nhl-auth/check":      KindGate,
+		"/nhl-auth/oidc/login": KindGate,
+		"/login":               KindGated, // no longer a gate path since 4.0
 		"/api":                 KindBypass,
 		"/api/thing":           KindBypass,
 		"/static/app.js":       KindBypass,
@@ -72,6 +75,7 @@ func TestGateRoutesOutrankBypassRules(t *testing.T) {
 		"/apixyz":              KindGated, // not a prefix extension of /api
 		"/healthz":             KindGated, // /health is exact
 		"/nhl-authorised":      KindGated,
+		"/AppShieldx":          KindGated,
 	} {
 		if got := rt.Match(path); got != want {
 			t.Errorf("Match(%q) = %s, want %s", path, got, want)
@@ -164,6 +168,7 @@ func TestHashContentPaths(t *testing.T) {
 func TestOAuthProtectedPathOutranksBypass(t *testing.T) {
 	c := cfg(t, map[string]string{
 		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
+		"OIDC_REGISTRAR_URL":     "http://auth-registrar:9092",
 		"APP_NAME":               "beacon",
 		"REDIRECT_HOST_SUFFIXES": "x.example.com",
 		"ALLOWED_PATHS":          "mcp",
@@ -185,6 +190,7 @@ func TestOAuthProtectedPathOutranksBypass(t *testing.T) {
 func TestBrokerRoutes(t *testing.T) {
 	c := cfg(t, map[string]string{
 		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
+		"OIDC_REGISTRAR_URL":     "http://auth-registrar:9092",
 		"APP_NAME":               "beacon",
 		"REDIRECT_HOST_SUFFIXES": "x.example.com",
 	})
@@ -203,13 +209,21 @@ func TestBrokerRoutes(t *testing.T) {
 		}
 	}
 
-	// With the broker disabled those paths are ordinary gated traffic and go
-	// to the backend, matching 2.x with the placeholder blanked.
-	rt = newRouter(t, cfg(t, nil), Deps{})
-	for _, p := range []string{"/.well-known/openid-configuration", "/AppShield/oidc/auth"} {
-		if got := rt.Match(p); got != KindGated {
-			t.Errorf("broker disabled: Match(%q) = %s, want gated", p, got)
+	// Gate routes under /AppShield/ stay the gate's with the broker on.
+	for _, p := range []string{"/AppShield/login", "/AppShield/sso/callback", "/AppShield/oauthx"} {
+		if got := rt.Match(p); got != KindGate {
+			t.Errorf("Match(%q) = %s, want gate", p, got)
 		}
+	}
+
+	// With the broker disabled the discovery documents are ordinary gated
+	// traffic and go to the backend; /AppShield/ stays reserved.
+	rt = newRouter(t, cfg(t, nil), Deps{})
+	if got := rt.Match("/.well-known/openid-configuration"); got != KindGated {
+		t.Errorf("broker disabled: Match(well-known) = %s, want gated", got)
+	}
+	if got := rt.Match("/AppShield/oidc/auth"); got != KindGate {
+		t.Errorf("broker disabled: Match(/AppShield/oidc/auth) = %s, want gate", got)
 	}
 }
 
@@ -308,21 +322,22 @@ func TestDeniedRequestNeverReachesProxy(t *testing.T) {
 func TestRoutesDispatchToTheirHandlers(t *testing.T) {
 	c := cfg(t, map[string]string{
 		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
+		"OIDC_REGISTRAR_URL":     "http://auth-registrar:9092",
 		"APP_NAME":               "beacon",
 		"REDIRECT_HOST_SUFFIXES": "x.example.com",
 	})
 	var seen string
 	rt := newRouter(t, c, Deps{
-		Login:   named("login", &seen),
-		NhlAuth: named("nhl-auth", &seen),
-		Broker:  named("broker", &seen),
-		Proxy:   named("proxy", &seen),
-		Auth:    allowAll{id: identity.Identity{Method: identity.MethodOIDC, Sub: "s"}},
+		Gate:   named("gate", &seen),
+		Broker: named("broker", &seen),
+		Proxy:  named("proxy", &seen),
+		Auth:   allowAll{id: identity.Identity{Method: identity.MethodOIDC, Sub: "s"}},
 	})
 
 	for path, want := range map[string]string{
-		"/login":                                "login",
-		"/nhl-auth/check":                       "nhl-auth",
+		"/login":                                "proxy",
+		"/AppShield/login":                      "gate",
+		"/nhl-auth/check":                       "gate",
 		"/AppShield/oidc/auth":                  "broker",
 		"/.well-known/oauth-protected-resource": "broker",
 		"/whatever":                             "proxy",
@@ -332,6 +347,64 @@ func TestRoutesDispatchToTheirHandlers(t *testing.T) {
 		rt.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
 		if seen != want {
 			t.Errorf("%s dispatched to %q, want %q", path, seen, want)
+		}
+	}
+}
+
+// The pre-4.0 paths are served in place: same handler, rewritten path, no
+// redirect, so an OIDC callback or a POST keeps its method and body.
+func TestLegacyPathsAreRewrittenInPlace(t *testing.T) {
+	var gotPath, gotMethod string
+	gate := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+	})
+	rt := newRouter(t, cfg(t, nil), Deps{Gate: gate})
+
+	for old, want := range map[string]string{
+		"/nhl-auth/login":              "/AppShield/login",
+		"/nhl-auth/logout":             "/AppShield/logout",
+		"/nhl-auth/logged-out":         "/AppShield/logged-out",
+		"/nhl-auth/sessions/revoke":    "/AppShield/sessions/revoke",
+		"/nhl-auth/oidc/login":         "/AppShield/sso/login",
+		"/nhl-auth/oidc/callback":      "/AppShield/sso/callback",
+		"/nhl-auth/backchannel-logout": "/AppShield/sso/backchannel-logout",
+		"/nhl-auth/unknown":            "/nhl-auth/unknown", // reserved, not rewritten
+	} {
+		gotPath, gotMethod = "", ""
+		rec := httptest.NewRecorder()
+		rt.ServeHTTP(rec, httptest.NewRequest("POST", old+"?code=x", nil))
+		if gotPath != want || gotMethod != "POST" {
+			t.Errorf("%s reached the gate as %s %q, want POST %q", old, gotMethod, gotPath, want)
+		}
+		if rec.Code >= 300 && rec.Code < 400 {
+			t.Errorf("%s answered with a redirect (%d)", old, rec.Code)
+		}
+	}
+}
+
+// Forwarding headers from an untrusted peer never reach anything downstream.
+func TestUntrustedForwardingHeadersAreDropped(t *testing.T) {
+	var got http.Header
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.Header.Clone() })
+
+	for _, tc := range []struct {
+		remote  string
+		trusted bool
+	}{
+		{"203.0.113.9:4000", false}, // public address: a client, not a proxy
+		{"172.18.0.4:4000", true},   // container network: the reverse proxy
+	} {
+		rt := newRouter(t, cfg(t, nil), Deps{Proxy: proxy})
+		req := httptest.NewRequest("GET", "/x", nil)
+		req.RemoteAddr = tc.remote
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "evil.example")
+		req.Header.Set("Forwarded", "for=1.2.3.4")
+		rt.ServeHTTP(httptest.NewRecorder(), req)
+
+		kept := got.Get("X-Forwarded-Proto") != "" || got.Get("X-Forwarded-Host") != "" || got.Get("Forwarded") != ""
+		if kept != tc.trusted {
+			t.Errorf("remote %s: forwarding headers kept = %v, want %v", tc.remote, kept, tc.trusted)
 		}
 	}
 }

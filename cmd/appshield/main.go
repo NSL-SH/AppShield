@@ -28,7 +28,7 @@ import (
 )
 
 // version is stamped at build time with -ldflags "-X main.version=...".
-var version = "3.0.0-dev"
+var version = "4.0.0-dev"
 
 // sessionSweep reclaims memory held by sessions nobody returns for. Lookups
 // also expire lazily, so this is housekeeping rather than enforcement.
@@ -72,12 +72,12 @@ func run() error {
 
 	gate := authn.New(authn.Deps{Cfg: cfg, Sessions: sessions, Prop: prop})
 
-	nhlAuth := http.NewServeMux()
-	gate.RegisterRoutes(nhlAuth)
+	gateMux := http.NewServeMux()
+	gate.RegisterRoutes(gateMux)
 
 	if cfg.Mode == config.AuthOIDC {
 		rp := oidcrp.New(cfg, sessions, time.Now)
-		rp.RegisterRoutes(nhlAuth)
+		rp.RegisterRoutes(gateMux)
 		// Lets logout end the IdP session too, not just the local one.
 		gate.Logout = rp
 	}
@@ -108,8 +108,7 @@ func run() error {
 	rt := router.New(router.Deps{
 		Cfg:        cfg,
 		Auth:       auth,
-		Login:      gate.LoginPage(),
-		NhlAuth:    nhlAuth,
+		Gate:       gateMux,
 		Broker:     brokerHandler,
 		Proxy:      proxy.New(cfg),
 		Propagator: prop,
@@ -187,12 +186,22 @@ func banner(c *config.Config) {
 	if c.AppName != "" {
 		log.Printf("  app             %s", c.AppName)
 	}
-	if len(c.AppHosts) > 0 {
-		log.Printf("  public hosts    %v", c.AppHosts)
+	if len(c.AllowedOrigins) > 0 {
+		log.Printf("  public origins  %v", c.AllowedOrigins)
 		log.Printf("  canonical       %s", c.CanonicalOrigin)
 	}
+	log.Printf("  trusted proxies %s", c.TrustedProxies)
 	if c.Mode == config.AuthOIDC {
-		log.Printf("  registrar       %s", c.RegistrarURL)
+		switch c.OIDCSource {
+		case config.OIDCRegistrar:
+			log.Printf("  registrar       %s", c.RegistrarURL)
+		case config.OIDCStatic:
+			log.Printf("  issuer          %s (client %s)", c.IssuerURL, c.ClientID)
+			if c.InternalIssuerURL != "" {
+				log.Printf("  back-channel    %s", c.InternalIssuerURL)
+			}
+		}
+		log.Printf("  scopes          %v", c.Scopes)
 		if len(c.RequiredGroups) > 0 {
 			log.Printf("  required groups %v", c.RequiredGroups)
 		}

@@ -178,6 +178,7 @@ func TestOAuthProtectedPath(t *testing.T) {
 		t.Run(resource, func(t *testing.T) {
 			c, _ := load(t, base(map[string]string{
 				"OAUTH_RESOURCE":         resource,
+				"OIDC_REGISTRAR_URL":     "http://reg:9092",
 				"APP_NAME":               "beacon",
 				"REDIRECT_HOST_SUFFIXES": "x.example.com",
 			}))
@@ -191,21 +192,46 @@ func TestOAuthProtectedPath(t *testing.T) {
 	}
 }
 
-func TestOAuthResourceAliasAndValidation(t *testing.T) {
-	c, _ := load(t, base(map[string]string{"MCP_OAUTH_RESOURCE": "https://a.example.com/mcp"}))
-	if !c.OAuthEnabled || c.OAuthResource != "https://a.example.com/mcp" {
-		t.Errorf("MCP_OAUTH_RESOURCE alias not honoured: %+v", c.OAuthResource)
+func TestOAuthResourceValidation(t *testing.T) {
+	oidc := map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"}
+	with := func(k, v string) map[string]string {
+		m := map[string]string{k: v}
+		for kk, vv := range oidc {
+			m[kk] = vv
+		}
+		return base(m)
 	}
-	// OAUTH_RESOURCE wins over the alias.
-	c, _ = load(t, base(map[string]string{
-		"OAUTH_RESOURCE":     "https://real.example.com/mcp",
-		"MCP_OAUTH_RESOURCE": "https://alias.example.com/mcp",
-	}))
-	if c.OAuthResource != "https://real.example.com/mcp" {
-		t.Errorf("OAUTH_RESOURCE should win, got %q", c.OAuthResource)
-	}
-	if _, _, err := Load(env(base(map[string]string{"OAUTH_RESOURCE": "not-a-url"})), "myapp"); err == nil {
+	if _, _, err := Load(env(with("OAUTH_RESOURCE", "not-a-url")), "myapp"); err == nil {
 		t.Error("expected a relative OAUTH_RESOURCE to be refused")
+	}
+
+	// The 2.x alias is gone: it warns, and enables nothing.
+	c, warns := load(t, with("MCP_OAUTH_RESOURCE", "https://a.example.com/mcp"))
+	if c.OAuthEnabled {
+		t.Error("MCP_OAUTH_RESOURCE must no longer enable the broker")
+	}
+	if !hasWarn(warns, "MCP_OAUTH_RESOURCE is set but ignored") {
+		t.Errorf("expected a removal warning, got %v", warns)
+	}
+	_, warns = load(t, with("OAUTH_LEGACY_SWEEP", "true"))
+	if !hasWarn(warns, "OAUTH_LEGACY_SWEEP is set but ignored") {
+		t.Errorf("expected a removal warning, got %v", warns)
+	}
+}
+
+// The broker issues tokens to the account behind an SSO session. Without SSO
+// no authorization could ever complete, so the gate refuses to boot instead of
+// advertising an authorization server that cannot authorize.
+func TestOAuthResourceRequiresOIDC(t *testing.T) {
+	for name, extra := range map[string]map[string]string{
+		"no auth":  {},
+		"password": {"USER": "admin", "PASSWORD": "pw"},
+	} {
+		extra["OAUTH_RESOURCE"] = "https://a.example.com/mcp"
+		_, _, err := Load(env(base(extra)), "myapp")
+		if err == nil || !strings.Contains(err.Error(), "OAUTH_RESOURCE requires OIDC") {
+			t.Errorf("%s: err = %v, want the OIDC requirement", name, err)
+		}
 	}
 }
 
@@ -249,10 +275,11 @@ func TestRemovedAuthWithOAuthBrokerBoots(t *testing.T) {
 	if _, _, err := Load(env(base(map[string]string{
 		"AUTH_HASH":              "deadbeef",
 		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
+		"OIDC_REGISTRAR_URL":     "http://reg:9092",
 		"APP_NAME":               "beacon",
 		"REDIRECT_HOST_SUFFIXES": "x.example.com",
 	})), "myapp"); err != nil {
-		t.Fatalf("broker counts as authentication, should boot: %v", err)
+		t.Fatalf("OIDC + broker counts as authentication, should boot: %v", err)
 	}
 }
 
@@ -283,7 +310,7 @@ func TestRealWorldBypassPaths(t *testing.T) {
 
 // In 2.x these compiled to a regex that outranked the gate's own routes.
 func TestBypassPathsCannotShadowReservedRoutes(t *testing.T) {
-	for _, v := range []string{"login", "health", "nhl-auth", "AppShield", "LOGIN", "nhl-auth/check", "/login/"} {
+	for _, v := range []string{"health", "nhl-auth", "AppShield", "appshield", "nhl-auth/check", "/AppShield/login/"} {
 		if _, err := bypassPaths(v); err == nil {
 			t.Errorf("ALLOWED_PATHS=%q must be rejected as shadowing a gate route", v)
 		}

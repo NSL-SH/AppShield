@@ -14,6 +14,7 @@ import (
 
 	"github.com/yundera/appshield/internal/config"
 	"github.com/yundera/appshield/internal/identity"
+	"github.com/yundera/appshield/internal/routes"
 )
 
 // Authenticator decides whether a request may reach the backend. When it
@@ -29,8 +30,7 @@ type Kind int
 
 const (
 	KindHealth Kind = iota
-	KindLogin
-	KindNhlAuth
+	KindGate
 	KindBroker
 	KindBypass
 	KindGated
@@ -40,10 +40,8 @@ func (k Kind) String() string {
 	switch k {
 	case KindHealth:
 		return "health"
-	case KindLogin:
-		return "login"
-	case KindNhlAuth:
-		return "nhl-auth"
+	case KindGate:
+		return "gate"
 	case KindBroker:
 		return "broker"
 	case KindBypass:
@@ -58,8 +56,7 @@ func (k Kind) String() string {
 type Deps struct {
 	Cfg        *config.Config
 	Auth       Authenticator
-	Login      http.Handler
-	NhlAuth    http.Handler
+	Gate       http.Handler // the gate's own /AppShield/ routes
 	Broker     http.Handler
 	Proxy      http.Handler
 	Propagator *identity.Propagator
@@ -86,20 +83,25 @@ func (rt *Router) Match(path string) Kind {
 	// 1. The gate's own routes always win. In 2.x a bypass regex could
 	//    outrank these; config rejects such a rule now, and this ordering
 	//    makes the guarantee structural rather than incidental.
+	//    /AppShield/ is reserved whether or not the broker runs: a backend
+	//    path there would change meaning the day OAUTH_RESOURCE is set.
 	switch {
-	case path == "/health":
+	case path == routes.Health:
 		return KindHealth
-	case path == "/login" || strings.HasPrefix(path, "/login/"):
-		return KindLogin
-	case strings.HasPrefix(path, "/nhl-auth/"):
-		return KindNhlAuth
-	}
-
-	// 2. Broker-owned routes, when enabled.
-	if rt.Broker != nil {
-		if rt.brokerWellKnown[path] || strings.HasPrefix(path, "/AppShield/") {
+	case strings.HasPrefix(path, routes.Prefix):
+		if rt.Broker != nil && routes.IsBroker(path) {
 			return KindBroker
 		}
+		return KindGate
+	case strings.HasPrefix(path, routes.LegacyPrefix):
+		// Known legacy routes are rewritten before matching (ServeHTTP);
+		// anything else under the old prefix stays reserved and 404s.
+		return KindGate
+	}
+
+	// 2. Broker discovery documents, when enabled.
+	if rt.Broker != nil && rt.brokerWellKnown[path] {
+		return KindBroker
 	}
 
 	// 3. The OAuth-protected resource. nginx expressed this as `^~`, a prefix
@@ -177,23 +179,31 @@ func underPrefix(path, prefix string) bool {
 }
 
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Before anything reads them: forwarding headers from a peer that is not
+	// a trusted proxy are a client's say-so, so they are dropped here and the
+	// connection itself is believed instead.
+	rt.Cfg.TrustedProxies.Sanitize(r)
+
+	// The pre-4.0 /nhl-auth/ routes are answered in place, not redirected: an
+	// OIDC callback or a POST must not lose its method or body to a 3xx.
+	if p, ok := routes.Legacy(r.URL.Path); ok {
+		r.URL.Path, r.URL.RawPath = p, ""
+	}
+
 	if rt.Cfg.MaxBodyBytes > 0 && r.Body != nil {
 		r.Body = http.MaxBytesReader(w, r.Body, rt.Cfg.MaxBodyBytes)
 	}
 
 	switch rt.Match(r.URL.Path) {
 	case KindHealth:
-		// Literal 200, unauthenticated — matches nginx.conf:80-82. Kept so
+		// Literal 200, unauthenticated, as in 2.x. Kept so
 		// compose files can finally define a healthcheck against it.
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("OK"))
 
-	case KindLogin:
-		rt.Login.ServeHTTP(w, r)
-
-	case KindNhlAuth:
-		rt.NhlAuth.ServeHTTP(w, r)
+	case KindGate:
+		rt.Gate.ServeHTTP(w, r)
 
 	case KindBroker:
 		rt.Broker.ServeHTTP(w, r)

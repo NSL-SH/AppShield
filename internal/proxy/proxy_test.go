@@ -305,3 +305,50 @@ func TestUnreachableBackendReturns502WithoutLeakingDetail(t *testing.T) {
 		t.Errorf("body leaks upstream error detail: %q", body)
 	}
 }
+
+// The backend is told the same public host the gate uses for its own redirects
+// and cookies, and the real client address behind the trusted proxy.
+func TestForwardedHostAndRealIPFollowTheTrustedProxy(t *testing.T) {
+	var got http.Header
+	var gotHost string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Clone()
+		gotHost = r.Host
+	}))
+	defer backend.Close()
+	p := newTestProxy(t, backend, nil)
+
+	// What reaches the proxy after the router: a request from the reverse
+	// proxy (loopback is trusted by default) carrying its forwarding headers.
+	req := httptest.NewRequest("GET", "/x", nil)
+	req.RemoteAddr = "127.0.0.1:5000"
+	req.Host = "app-internal:80"
+	req.Header.Set("X-Forwarded-Host", "App.Example.com, inner.example")
+	req.Header.Set("X-Forwarded-For", "6.6.6.6, 198.51.100.4")
+	p.ServeHTTP(httptest.NewRecorder(), req)
+
+	if v := got.Get("X-Forwarded-Host"); v != "app.example.com" {
+		t.Errorf("X-Forwarded-Host = %q, want the proxy's first host", v)
+	}
+	if gotHost != "app-internal" {
+		t.Errorf("Host = %q, want the request's own Host untouched", gotHost)
+	}
+	if v := got.Get("X-Real-IP"); v != "198.51.100.4" {
+		t.Errorf("X-Real-IP = %q, want the right-most untrusted hop", v)
+	}
+	if v := got.Get("X-Forwarded-For"); v != "6.6.6.6, 198.51.100.4, 127.0.0.1" {
+		t.Errorf("X-Forwarded-For = %q", v)
+	}
+}
+
+func TestPublicHost(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Host = "Direct.Example.com:8443"
+	if got := PublicHost(r); got != "direct.example.com" {
+		t.Errorf("PublicHost = %q", got)
+	}
+	r.Header.Set("X-Forwarded-Host", "public.example.com")
+	if got := PublicHost(r); got != "public.example.com" {
+		t.Errorf("PublicHost = %q", got)
+	}
+}

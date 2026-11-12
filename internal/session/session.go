@@ -23,7 +23,7 @@ import (
 const CookieName = "appshield_session"
 
 // saveDebounce coalesces bursts of mutations into one write, matching the
-// 100 ms trailing-edge debounce in app.js:190-205.
+// 100 ms trailing-edge debounce of the 2.x auth service.
 const saveDebounce = 100 * time.Millisecond
 
 // Claims is the identity an OIDC login produced. Additive: sessions restored

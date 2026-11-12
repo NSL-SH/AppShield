@@ -17,6 +17,7 @@ import (
 	"github.com/yundera/appshield/internal/config"
 	"github.com/yundera/appshield/internal/identity"
 	"github.com/yundera/appshield/internal/proxy"
+	"github.com/yundera/appshield/internal/routes"
 	"github.com/yundera/appshield/internal/session"
 	"github.com/yundera/appshield/web"
 )
@@ -178,9 +179,9 @@ func (g *Gate) challenge(w http.ResponseWriter, r *http.Request, oauthProtected 
 
 	switch g.Cfg.Mode {
 	case config.AuthOIDC:
-		redirectTo(w, r, "/nhl-auth/oidc/login")
+		redirectTo(w, r, routes.SSOLogin)
 	case config.AuthCredentials:
-		redirectTo(w, r, "/login")
+		redirectTo(w, r, routes.Login)
 	default:
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 	}
@@ -202,28 +203,27 @@ func (g *Gate) forbidden(w http.ResponseWriter) {
 
 // --- routes --------------------------------------------------------------
 
-// LoginPage serves GET /login.
-func (g *Gate) LoginPage() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// With OIDC configured there is no local login form; bounce straight
-		// into the SSO flow so a stale bookmark still works.
-		if g.Cfg.Mode == config.AuthOIDC {
-			redirectTo(w, r, "/nhl-auth/oidc/login")
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(web.LoginHTML)
-	})
+// handleLoginPage serves GET /AppShield/login, the password form.
+func (g *Gate) handleLoginPage(w http.ResponseWriter, r *http.Request) {
+	// With OIDC configured there is no local login form; bounce straight
+	// into the SSO flow so a stale bookmark still works.
+	if g.Cfg.Mode == config.AuthOIDC {
+		redirectTo(w, r, routes.SSOLogin)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(web.LoginHTML)
 }
 
-// RegisterRoutes adds the gate's own /nhl-auth endpoints. The OIDC relying
-// party registers its routes on the same mux.
+// RegisterRoutes adds the gate's own endpoints under /AppShield/. The OIDC
+// relying party registers its routes on the same mux.
 func (g *Gate) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /nhl-auth/login", g.handleLogin)
-	mux.HandleFunc("/nhl-auth/logout", g.handleLogout)
-	mux.HandleFunc("/nhl-auth/logged-out", g.handleLoggedOut)
-	mux.HandleFunc("POST /nhl-auth/sessions/revoke", g.handleRevoke)
+	mux.HandleFunc("GET "+routes.Login, g.handleLoginPage)
+	mux.HandleFunc("POST "+routes.Login, g.handleLogin)
+	mux.HandleFunc(routes.Logout, g.handleLogout)
+	mux.HandleFunc(routes.LoggedOut, g.handleLoggedOut)
+	mux.HandleFunc("POST "+routes.RevokeLogin, g.handleRevoke)
 }
 
 func (g *Gate) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -244,7 +244,7 @@ func (g *Gate) handleLogin(w http.ResponseWriter, r *http.Request) {
 			time.Sleep(d)
 		}
 		log.Printf("[auth] failed login for %q", user)
-		http.Redirect(w, r, "/login?error=1&redirect="+
+		http.Redirect(w, r, routes.Login+"?error=1&redirect="+
 			url.QueryEscape(safeRedirect(r, r.PostFormValue("redirect"))), http.StatusFound)
 		return
 	}
@@ -358,11 +358,7 @@ func (g *Gate) expireCookie(r *http.Request) *http.Cookie {
 
 // PublicOrigin is the externally visible origin of this request.
 func PublicOrigin(r *http.Request) string {
-	host := r.Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = r.Host
-	}
-	return proxy.Scheme(r) + "://" + proxy.HostOnly(host)
+	return proxy.Scheme(r) + "://" + proxy.PublicHost(r)
 }
 
 // safeRedirect resolves a caller-supplied redirect against this request's own

@@ -249,7 +249,7 @@ func TestLoginRedirectsWithPKCEAndState(t *testing.T) {
 	_, _, mux := newClient(t, reg, nil)
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login?redirect=%2Fdash"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login?redirect=%2Fdash"))
 
 	if rec.Code != http.StatusFound {
 		t.Fatalf("status = %d, want 302: %s", rec.Code, rec.Body.String())
@@ -286,7 +286,7 @@ func TestRegistrationHappensOnceAndIsShared(t *testing.T) {
 	_, _, mux := newClient(t, reg, nil)
 
 	for i := 0; i < 3; i++ {
-		mux.ServeHTTP(httptest.NewRecorder(), request("GET", "/nhl-auth/oidc/login"))
+		mux.ServeHTTP(httptest.NewRecorder(), request("GET", "/AppShield/sso/login"))
 	}
 	if n := reg.calls.Load(); n != 1 {
 		t.Errorf("registrar was called %d times, want 1", n)
@@ -304,7 +304,7 @@ func TestFailedRegistrationIsRetried(t *testing.T) {
 	c.now = clk.Now
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
@@ -315,7 +315,7 @@ func TestFailedRegistrationIsRetried(t *testing.T) {
 
 	clk.Advance(failureBackoff)
 	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusFound {
 		t.Errorf("retry status = %d, want 302 — a failure was cached", rec.Code)
 	}
@@ -351,7 +351,7 @@ func TestInternalIssuerKeepsTheBackChannelOnBox(t *testing.T) {
 	c, store, mux := newClient(t, reg, nil)
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusFound {
 		t.Fatalf("login status = %d, want 302 — discovery did not use the internal address: %s", rec.Code, rec.Body.String())
 	}
@@ -410,7 +410,7 @@ func TestUnusableInternalIssuerFailsInsteadOfFallingBack(t *testing.T) {
 	c.now = clk.Now
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
@@ -418,7 +418,7 @@ func TestUnusableInternalIssuerFailsInsteadOfFallingBack(t *testing.T) {
 	internal = op.URL
 	clk.Advance(failureBackoff)
 	rec = httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusFound {
 		t.Errorf("retry status = %d, want 302 — the failure was cached", rec.Code)
 	}
@@ -471,7 +471,7 @@ func TestBackchannelRewritesOnlyURLsUnderTheIssuer(t *testing.T) {
 func startLogin(t *testing.T, mux http.Handler, redirect string) string {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	target := "/nhl-auth/oidc/login"
+	target := "/AppShield/sso/login"
 	if redirect != "" {
 		target += "?redirect=" + url.QueryEscape(redirect)
 	}
@@ -665,7 +665,7 @@ func TestEndSessionURL(t *testing.T) {
 	rec := callback(t, mux, state)
 	sess, _ := store.Get(rec.Result().Cookies()[0].Value)
 
-	raw := c.EndSessionURL(request("GET", "/nhl-auth/logout"), sess)
+	raw := c.EndSessionURL(request("GET", "/AppShield/logout"), sess)
 	if raw == "" {
 		t.Fatal("no end-session URL was produced")
 	}
@@ -708,7 +708,7 @@ func TestEndSessionURLDropsAHintTheOPCanNoLongerVerify(t *testing.T) {
 	}
 	op.key = rotated
 
-	raw := c.EndSessionURL(request("GET", "/nhl-auth/logout"), sess)
+	raw := c.EndSessionURL(request("GET", "/AppShield/logout"), sess)
 	if !strings.HasPrefix(raw, op.URL+"/logout") {
 		t.Fatalf("URL = %q, want the OP end-session endpoint — the OP session must still be ended", raw)
 	}
@@ -744,7 +744,7 @@ func TestEndSessionURLKeepsAnExpiredHint(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	raw := c.EndSessionURL(request("GET", "/nhl-auth/logout"), &session.Session{IDToken: expired})
+	raw := c.EndSessionURL(request("GET", "/AppShield/logout"), &session.Session{IDToken: expired})
 	u, _ := url.Parse(raw)
 	q := u.Query()
 	if q.Get("id_token_hint") != expired {
@@ -761,7 +761,7 @@ func TestEndSessionURLEmptyBeforeRegistration(t *testing.T) {
 	reg := newFakeRegistrar(t, op)
 	c, _, _ := newClient(t, reg, nil)
 
-	got := c.EndSessionURL(request("GET", "/nhl-auth/logout"), &session.Session{IDToken: "x"})
+	got := c.EndSessionURL(request("GET", "/AppShield/logout"), &session.Session{IDToken: "x"})
 	if got != "" {
 		t.Errorf("EndSessionURL = %q, want empty", got)
 	}
@@ -984,7 +984,7 @@ func TestRegistrationFallsBackToRequestOriginWithNoHostSuffixes(t *testing.T) {
 
 	mux := http.NewServeMux()
 	New(cfg, store, now).RegisterRoutes(mux)
-	mux.ServeHTTP(httptest.NewRecorder(), request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(httptest.NewRecorder(), request("GET", "/AppShield/sso/login"))
 
 	if len(got.RedirectURIs) != 1 {
 		t.Fatalf("redirect_uris = %v, want exactly one derived from the request origin", got.RedirectURIs)
@@ -1049,7 +1049,7 @@ func TestRegistrarLoginUnavailableShowsTheSetupLink(t *testing.T) {
 	_, _, mux := newClient(t, reg, nil)
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	body := assertUnavailablePage(t, rec)
 	if !strings.Contains(body, `href="https://admin-example.com/"`) || !strings.Contains(body, "Finish setup") {
 		t.Errorf("the page does not link to the setup URL:\n%s", body)
@@ -1063,7 +1063,7 @@ func TestUnavailableWithoutSetupURLSaysStartingUp(t *testing.T) {
 	_, _, mux := newClient(t, reg, nil)
 
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	body := assertUnavailablePage(t, rec)
 	if strings.Contains(body, "Finish setup") || !strings.Contains(body, "starting up") {
 		t.Errorf("want the starting-up page:\n%s", body)
@@ -1086,7 +1086,7 @@ func TestSetupURLIsValidatedAndEscaped(t *testing.T) {
 			_, _, mux := newClient(t, reg, nil)
 
 			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+			mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 			body := assertUnavailablePage(t, rec)
 			for _, bad := range []string{"javascript:", "<script>", "user:pw", `href="/relative`} {
 				if strings.Contains(body, bad) {
@@ -1108,7 +1108,7 @@ func TestFailedRegistrationBacksOff(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+		mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 		assertUnavailablePage(t, rec)
 	}
 	if n := reg.calls.Load(); n != 1 {
@@ -1118,7 +1118,7 @@ func TestFailedRegistrationBacksOff(t *testing.T) {
 	reg.unavailable.Store(nil)
 	clk.Advance(failureBackoff)
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusFound {
 		t.Errorf("status after the backoff = %d, want 302", rec.Code)
 	}
@@ -1141,7 +1141,7 @@ func TestOPDownAfterRegistrationShowsThePageAndReRegisters(t *testing.T) {
 	op.down.Store(true)
 	clk.Advance(probeTTL)
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	assertUnavailablePage(t, rec)
 	c.regMu.Lock()
 	cleared := c.reg == nil
@@ -1171,7 +1171,7 @@ func TestLivenessProbeIsCachedBriefly(t *testing.T) {
 	op.down.Store(true)
 	// Still inside probeTTL: the cached probe stands.
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/nhl-auth/oidc/login"))
+	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusFound {
 		t.Errorf("status = %d, want 302 from the cached probe", rec.Code)
 	}
@@ -1208,7 +1208,7 @@ func TestEndSessionURLEmptyWhenTheOPIsDown(t *testing.T) {
 
 	op.down.Store(true)
 	clk.Advance(probeTTL)
-	if got := c.EndSessionURL(request("GET", "/nhl-auth/logout"), sess); got != "" {
+	if got := c.EndSessionURL(request("GET", "/AppShield/logout"), sess); got != "" {
 		t.Errorf("EndSessionURL = %q, want empty while the OP is down", got)
 	}
 }

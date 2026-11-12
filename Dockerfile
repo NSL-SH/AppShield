@@ -1,8 +1,5 @@
-# AppShield 3.0 — single static binary, no shell, no package manager, no nginx.
-#
-# Replaces the 2.x image (nginx:latest + NodeSource Node 22, 589 MB) with a
-# ~11 MB scratch image. Dockerfile.v2 still builds the 2.x nginx+Node image and
-# is kept until 3.0 has proven itself in staging, so a rollback stays buildable.
+# AppShield — single static binary on scratch: no shell, no package manager.
+# ~14 MB, against 589 MB for the 2.x nginx + Node image it replaced.
 
 # --platform=$BUILDPLATFORM keeps the toolchain native and lets Go cross-compile
 # for the target. The alternative — emulating an arm64 Go compile under QEMU —
@@ -20,7 +17,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 COPY web ./web
 
-ARG VERSION=3.0.0-dev
+ARG VERSION=4.0.0-dev
 # -s -w drop the symbol table and DWARF; the binary is not debugged in place.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \

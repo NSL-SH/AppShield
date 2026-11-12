@@ -15,11 +15,10 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Checkout repository with submodules
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          submodules: 'true'
       - name: Set up Go
         uses: actions/setup-go@v5
         with:

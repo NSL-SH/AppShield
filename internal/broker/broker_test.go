@@ -321,7 +321,7 @@ func TestCorruptKeyRefusesToStart(t *testing.T) {
 	}
 	kv := map[string]string{
 		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OAUTH_RESOURCE": resource, "APP_NAME": "beacon",
+		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092", "APP_NAME": "beacon",
 		"REDIRECT_HOST_SUFFIXES": "example.com", "OAUTH_DATA_DIR": h.dir,
 	}
 	cfg, _, _ := config.Load(func(k string) string { return kv[k] }, "beacon")
@@ -339,7 +339,7 @@ func TestExistingKeyIsReused(t *testing.T) {
 	}
 	kv := map[string]string{
 		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OAUTH_RESOURCE": resource, "APP_NAME": "beacon",
+		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092", "APP_NAME": "beacon",
 		"REDIRECT_HOST_SUFFIXES": "example.com", "OAUTH_DATA_DIR": h.dir,
 	}
 	cfg, _, _ := config.Load(func(k string) string { return kv[k] }, "beacon")
@@ -361,7 +361,7 @@ func TestIssuerChangeRefusesToStart(t *testing.T) {
 	h := newHarness(t)
 	kv := map[string]string{
 		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OAUTH_RESOURCE": resource, "APP_NAME": "renamed",
+		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092", "APP_NAME": "renamed",
 		"REDIRECT_HOST_SUFFIXES": "example.com", "OAUTH_DATA_DIR": h.dir,
 	}
 	cfg, _, _ := config.Load(func(k string) string { return kv[k] }, "renamed")
@@ -477,7 +477,7 @@ func TestInteractionRedirectsToSSOWhenAnonymous(t *testing.T) {
 		t.Fatalf("status = %d", rec.Code)
 	}
 	loc := rec.Header().Get("Location")
-	if !strings.HasPrefix(loc, "/nhl-auth/oidc/login?redirect=") {
+	if !strings.HasPrefix(loc, "/AppShield/sso/login?redirect=") {
 		t.Errorf("Location = %q", loc)
 	}
 	if !strings.Contains(loc, url.QueryEscape(interaction)) {
@@ -503,7 +503,7 @@ func TestPasswordSessionCannotAuthorize(t *testing.T) {
 	r.AddCookie(&http.Cookie{Name: session.CookieName, Value: pwID})
 
 	rec = h.do(r)
-	if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/nhl-auth/oidc/login") {
+	if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/AppShield/sso/login") {
 		t.Errorf("Location = %q, want the SSO login", loc)
 	}
 }
@@ -995,4 +995,24 @@ func keysOf(m map[string]any) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// The operator page needs a session; without one it sends the browser through
+// SSO and back. Before 4.0 this pointed at /login, which is now a backend path.
+func TestAdminPageRequiresASession(t *testing.T) {
+	h := newHarness(t)
+
+	rec := h.do(httptest.NewRequest("GET", routeAdmin, nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", rec.Code)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/AppShield/sso/login?redirect="+url.QueryEscape(routeAdmin) {
+		t.Errorf("Location = %q", loc)
+	}
+
+	r := httptest.NewRequest("GET", routeAdmin+"/info", nil)
+	r.AddCookie(h.cookie)
+	if rec := h.do(r); rec.Code != http.StatusOK {
+		t.Errorf("with a session: status = %d", rec.Code)
+	}
 }

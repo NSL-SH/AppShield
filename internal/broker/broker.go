@@ -29,6 +29,7 @@ import (
 
 	"github.com/yundera/appshield/internal/config"
 	"github.com/yundera/appshield/internal/jose"
+	"github.com/yundera/appshield/internal/routes"
 	"github.com/yundera/appshield/internal/session"
 )
 
@@ -162,7 +163,7 @@ func (s *Server) checkIssuerStable() error {
 
 // Store exposes the sweeper to main.
 func (s *Server) SweepEvery(d time.Duration, stop <-chan struct{}) {
-	s.store.sweepEvery(d, s.cfg.OAuthLegacySweep, stop)
+	s.store.sweepEvery(d, stop)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -359,7 +360,7 @@ func (s *Server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	if sub == "" {
 		// Only an OIDC session identifies an account. Send the browser through
 		// SSO and come back here.
-		http.Redirect(w, r, "/nhl-auth/oidc/login?redirect="+
+		http.Redirect(w, r, routes.SSOLogin+"?redirect="+
 			url.QueryEscape(routeInteraction+uid), http.StatusFound)
 		return
 	}

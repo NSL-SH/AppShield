@@ -3,7 +3,9 @@ package broker
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 
+	"github.com/yundera/appshield/internal/routes"
 	"github.com/yundera/appshield/internal/session"
 )
 
@@ -26,12 +28,12 @@ func (s *Server) requireHuman(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(session.CookieName)
 		if err != nil {
-			http.Redirect(w, r, "/login?redirect="+r.URL.EscapedPath(), http.StatusFound)
+			http.Redirect(w, r, routes.SSOLogin+"?redirect="+url.QueryEscape(r.URL.EscapedPath()), http.StatusFound)
 			return
 		}
 		sess, ok := s.sessions.Get(c.Value)
 		if !ok || (sess.OIDCSub == "" && sess.PasswordHash == "") {
-			http.Redirect(w, r, "/login?redirect="+r.URL.EscapedPath(), http.StatusFound)
+			http.Redirect(w, r, routes.SSOLogin+"?redirect="+url.QueryEscape(r.URL.EscapedPath()), http.StatusFound)
 			return
 		}
 		next(w, r)

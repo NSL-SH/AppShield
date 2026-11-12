@@ -70,7 +70,7 @@ func TestAnonymousIsRedirectedToLogin(t *testing.T) {
 		t.Fatalf("status = %d, want 302", rec.Code)
 	}
 	loc := rec.Header().Get("Location")
-	if !strings.HasPrefix(loc, "/login?redirect=") {
+	if !strings.HasPrefix(loc, "/AppShield/login?redirect=") {
 		t.Fatalf("Location = %q", loc)
 	}
 	// Where the user was going must survive the round trip.
@@ -84,7 +84,7 @@ func TestOIDCModeRedirectsToSSO(t *testing.T) {
 	g := newGate(t, map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"})
 	rec := httptest.NewRecorder()
 	g.Authenticate(rec, httptest.NewRequest("GET", "/x", nil), false)
-	if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/nhl-auth/oidc/login?redirect=") {
+	if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/AppShield/sso/login?redirect=") {
 		t.Errorf("Location = %q", loc)
 	}
 }
@@ -272,6 +272,7 @@ func (f fakeBearer) VerifyBearer(tok string) (string, bool) {
 func TestBearerTokenGrantsOAuthIdentity(t *testing.T) {
 	g := newGate(t, map[string]string{
 		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
+		"OIDC_REGISTRAR_URL":     "http://reg:9092",
 		"APP_NAME":               "beacon",
 		"REDIRECT_HOST_SUFFIXES": "x.example.com",
 	})
@@ -293,6 +294,7 @@ func TestBearerTokenGrantsOAuthIdentity(t *testing.T) {
 func TestNonJWSBearerIsIgnored(t *testing.T) {
 	g := newGate(t, map[string]string{
 		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
+		"OIDC_REGISTRAR_URL":     "http://reg:9092",
 		"APP_NAME":               "beacon",
 		"REDIRECT_HOST_SUFFIXES": "x.example.com",
 	})
@@ -344,7 +346,7 @@ func TestNonProtectedPathStillRedirects(t *testing.T) {
 
 func postLogin(t *testing.T, g *Gate, form url.Values, https bool) *httptest.ResponseRecorder {
 	t.Helper()
-	r := httptest.NewRequest("POST", "/nhl-auth/login", strings.NewReader(form.Encode()))
+	r := httptest.NewRequest("POST", "/AppShield/login", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if https {
 		r.Header.Set("X-Forwarded-Proto", "https")
@@ -464,7 +466,7 @@ func TestLogoutClearsSessionAndCookie(t *testing.T) {
 	g := credGate(t)
 	c := withSession(t, g, &session.Session{Expires: testNow + 10_000, PasswordHash: g.Cfg.PasswordHash})
 
-	r := httptest.NewRequest("GET", "/nhl-auth/logout", nil)
+	r := httptest.NewRequest("GET", "/AppShield/logout", nil)
 	r.AddCookie(c)
 	rec := httptest.NewRecorder()
 	mux := http.NewServeMux()
@@ -489,7 +491,7 @@ func TestLogoutRejectsCrossSiteSubresource(t *testing.T) {
 	g := credGate(t)
 	c := withSession(t, g, &session.Session{Expires: testNow + 10_000, PasswordHash: g.Cfg.PasswordHash})
 
-	r := httptest.NewRequest("GET", "/nhl-auth/logout", nil)
+	r := httptest.NewRequest("GET", "/AppShield/logout", nil)
 	r.AddCookie(c)
 	r.Header.Set("Sec-Fetch-Site", "cross-site")
 	r.Header.Set("Sec-Fetch-Dest", "image")
@@ -510,7 +512,7 @@ func TestLogoutAllowsTopLevelCrossSiteNavigation(t *testing.T) {
 	g := credGate(t)
 	c := withSession(t, g, &session.Session{Expires: testNow + 10_000, PasswordHash: g.Cfg.PasswordHash})
 
-	r := httptest.NewRequest("GET", "/nhl-auth/logout", nil)
+	r := httptest.NewRequest("GET", "/AppShield/logout", nil)
 	r.AddCookie(c)
 	r.Header.Set("Sec-Fetch-Site", "cross-site")
 	r.Header.Set("Sec-Fetch-Dest", "document")
@@ -540,7 +542,7 @@ func controlToken(t *testing.T, g *Gate, lifetime int64) string {
 
 func postRevoke(t *testing.T, g *Gate, token string, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	r := httptest.NewRequest("POST", "/nhl-auth/sessions/revoke", strings.NewReader(body))
+	r := httptest.NewRequest("POST", "/AppShield/sessions/revoke", strings.NewReader(body))
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
 	}

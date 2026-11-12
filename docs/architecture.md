@@ -1,188 +1,98 @@
-# Architecture: Nginx Hash Lock + Yundera Authelia OIDC
+# Architecture
 
-This document describes how `nginx-hash-lock` integrates with Yundera's Authelia instance to provide zero-config OIDC authentication for apps installed on a PCS. It covers the static container layout, the data flow for a first-time user hit, and the trust boundaries the design relies on.
+AppShield is one Go process: an HTTP server that either answers a request itself or
+reverse-proxies it to a single backend. It has two dependencies, `coreos/go-oidc` and
+`golang.org/x/oauth2`. Everything else uses the standard library.
 
-## Components
-
-| Component | Repo | Role | Network exposure |
-|---|---|---|---|
-| **mesh-router-caddy** | mesh-router-root | Edge TLS termination, subdomain → container routing via labels | Public (`:80`, `:443`) |
-| **authelia** | — (upstream image `authelia/authelia:4.39`) | OIDC provider, user login, session management | Public via `auth-${DOMAIN}` (Caddy-routed) |
-| **auth-registrar** | mesh-router-root/mesh-router-auth | Auto-registers OIDC clients for apps; derives `client_id` from caller's container name via PTR | **Internal only** (`pcs` network, `:9092`) |
-| **nginx-hash-lock** (this repo) | Nginx-hash-lock | Per-app authentication sidecar. Terminates OIDC flow, manages session cookies, proxies to the real backend | Public via `<app>-<user>.${DOMAIN}` (Caddy-routed) |
-| **app backend** | *(each app)* | The actual service being protected (ttyd, Jellyfin, etc.) | Internal (reached only via hash-lock) |
-
-All of the above share the Docker `pcs` network. The app's backend container should have a name different from the hash-lock sidecar — the mesh-router routes `<container_name>-<user>.${DOMAIN}` to the container literally named `<container_name>`, so the sidecar must claim that name for subdomain routing to work.
-
-## Static architecture
-
-```mermaid
-flowchart TB
-    Browser[User's browser]
-
-    subgraph PcsHost["PCS host"]
-        direction TB
-
-        subgraph PcsNet["Docker network: pcs"]
-            direction TB
-
-            Caddy["<b>mesh-router-caddy</b><br/>TLS termination<br/>:80, :443"]
-
-            subgraph IdP["Authelia stack (template-root)"]
-                direction LR
-                Authelia["<b>authelia</b><br/>OIDC provider<br/>:9091"]
-                Registrar["<b>auth-registrar</b><br/>client registration<br/>:9092 (internal only)"]
-            end
-
-            subgraph AppStack["App stack (per-app compose)"]
-                direction LR
-                HashLock["<b>nginx-hash-lock</b><br/>container: <i>myapp</i><br/>nginx :80 + auth-service :9999"]
-                Backend["<b>app backend</b><br/>container: <i>myapp-backend</i>"]
-            end
-        end
-
-        subgraph HostFs["Host filesystem"]
-            Scripts[("/DATA/AppData/casaos/apps/yundera<br/>scripts + configuration.yml.tmpl")]
-            AuthData[("/DATA/AppData/yundera/auth<br/>clients.d/, secrets/, users_database.yml")]
-            Sock[("/var/run/docker.sock")]
-        end
-    end
-
-    Browser -- "HTTPS<br/>myapp-alice.nsl.sh" --> Caddy
-    Browser -- "HTTPS<br/>auth-alice.nsl.sh" --> Caddy
-    Caddy -- "reverse_proxy" --> HashLock
-    Caddy -- "reverse_proxy" --> Authelia
-    HashLock -- "proxy_pass (internal)" --> Backend
-
-    Registrar -. "rw" .-> AuthData
-    Registrar -. "ro" .-> Scripts
-    Registrar -. "docker run authelia crypto hash" .-> Sock
-    Authelia -. "reads rendered config" .-> AuthData
-
-    classDef pub fill:#e1f5ff,stroke:#0366d6
-    classDef internal fill:#fff4e1,stroke:#b36200
-    classDef file fill:#f6f8fa,stroke:#6a737d,stroke-dasharray: 3 3
-    class Caddy,Authelia,HashLock pub
-    class Registrar,Backend internal
-    class Scripts,AuthData,Sock file
+```
+              TLS proxy (Caddy, Traefik, …)
+                          │  HTTP, X-Forwarded-*
+                          ▼
+┌──────────────────────── appshield ───────────────────────┐
+│ router ─┬─ /health ─────────────────────────────── 200 OK │
+│         ├─ /AppShield/… ─┬─ gate mux (authn, oidcrp)      │
+│         │                └─ broker (OAuth 2.1), if on     │
+│         ├─ bypass rule ──────────────────── proxy ──────┐ │
+│         └─ everything else ── authn ── identity ─ proxy─┤ │
+└─────────────────────────────────────────────────────────┼─┘
+                                                          ▼
+                                                       backend
 ```
 
-**Key point:** `auth-registrar` is the only service that touches both the host Docker socket and `authelia`'s config files — it's a concentrated-trust component. Every other hash-lock sidecar stays unprivileged.
+## Packages
 
-## Data flow: first user hit on a protected path
+| Package | Role |
+|---|---|
+| `cmd/appshield` | Boot: load the config, print the banner, wire everything, shut down gracefully |
+| `config` | Turns the environment into a validated, immutable `Config`. Every refuse-to-boot rule lives here. |
+| `routes` | The list of gate paths, and the `/nhl-auth/` → `/AppShield/` aliases |
+| `forwarded` | `TRUSTED_PROXIES`: removes forwarding headers that came from an untrusted peer, and resolves the real client IP |
+| `router` | Decides, in an explicit and tested order, which handler serves a path |
+| `authn` | The gate decision (bearer token → session → challenge), the password form, logout and the revocation API |
+| `oidcrp` | The OIDC relying party: obtains client credentials (static or registrar), login, callback, RP-initiated and back-channel logout |
+| `session` | File-backed session store, with debounced writes and a periodic sweep |
+| `identity` | Strips every managed identity header, then sets the gate's own, plus the signed assertion |
+| `broker` | The OAuth 2.1 authorization server behind `OAUTH_RESOURCE`, with file-backed clients and grants |
+| `jose` | RS256 JWS and JWK for the broker. This is the only cryptography the binary does itself. |
+| `proxy` | `httputil.ReverseProxy`: DNS resolved on every dial, websockets, unbuffered streaming, `Location` rewriting |
+| `web` | The login, 403 and "sign-in unavailable" pages, embedded in the binary |
 
-This is the only non-trivial flow. Subsequent requests in the same session are a straight `auth_request → 200 → proxy_pass` with no round-trips to Authelia or the registrar.
+## One request
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant U as Browser
-    participant N as nginx (hash-lock)
-    participant A as auth-service :9999
-    participant R as auth-registrar :9092
-    participant Z as authelia
+1. **Trust.** The router calls `forwarded.Sanitize`. If the TCP peer is not in
+   `TRUSTED_PROXIES`, its `X-Forwarded-*`, `X-Real-IP` and `Forwarded` headers are deleted.
+   From here on, any code that reads them can rely on them.
+2. **Aliases.** A known `/nhl-auth/…` path is rewritten in place to its `/AppShield/…` name. It
+   is not redirected, so an OIDC callback or a POST keeps its method and body.
+3. **Match**, in this order:
+   1. `/health`
+   2. `/AppShield/…`: the broker for its own prefixes when it is enabled, otherwise the gate.
+      The prefix is reserved even with the broker off.
+   3. `/nhl-auth/…` (not a known alias): the gate, which answers 404
+   4. Broker discovery documents, when the broker is enabled
+   5. The OAuth-protected path. It outranks bypasses, so a Bearer-protected resource can never
+      be opened by an `ALLOWED_PATHS` rule.
+   6. Bypass rules
+   7. Everything else is gated
+4. **Gated:** `authn.Authenticate` accepts a broker Bearer token, then a session cookie. If
+   neither is present, it challenges the caller: an RFC 9728 `WWW-Authenticate` on the
+   OAuth-protected path, a redirect to SSO or to the login form otherwise. A session that fails
+   `OIDC_REQUIRED_GROUPS` gets a 403.
+5. **Identity:** `identity.Apply` clears the whole managed header set and writes the gate's
+   answer. Bypassed routes and no-auth mode get the clear without the write.
+6. **Proxy:** the request goes to `BACKEND_HOST:BACKEND_PORT` with `Host` preserved. The proxy
+   sets `X-Forwarded-Host` to the same public host the gate used for its own redirects.
 
-    U->>N: GET https://myapp-alice.nsl.sh/
-    N->>A: auth_request /internal-auth-check
-    A-->>N: 401 (no cookie)
-    N-->>U: 302 → /nhl-auth/oidc/login?redirect=/
+## OIDC credentials: two sources, one record
 
-    rect rgb(255, 244, 225)
-        Note over U,R: Registration (once per hash-lock container lifetime)
-        U->>N: GET /nhl-auth/oidc/login
-        N->>A: proxy_pass
-        A->>R: POST /register {redirect_uris}
-        Note over R: PTR lookup on caller IP<br/>→ container_name = "myapp"<br/>client_id derived, not accepted
-        R->>R: register-oidc-client.sh myapp ...<br/>(writes clients.d/myapp.yml,<br/>HUPs authelia)
-        R-->>A: {client_id, client_secret, issuer_url}
-        A->>A: cache OIDC client in memory<br/>+ openid-client.Issuer.discover(issuer_url)
-    end
+`oidcrp.Client.ensure` produces a `registration`: client id, secret, issuer, discovered
+provider, verifier and a back-channel HTTP client. Where the credentials come from depends on
+the source:
 
-    rect rgb(225, 245, 255)
-        Note over U,Z: Authorization code + PKCE
-        A-->>U: 302 → https://auth-alice.nsl.sh/authorize?<br/>client_id=myapp&code_challenge=...&state=...
-        U->>Z: GET /authorize
-        Z-->>U: Authelia login page
-        U->>Z: POST credentials
-        Z-->>U: 302 → /nhl-auth/oidc/callback?code=...&state=...
-        U->>N: GET /nhl-auth/oidc/callback
-        N->>A: proxy_pass
-        A->>Z: POST /token (code + code_verifier)
-        Z-->>A: {id_token, access_token}
-        A->>A: create session with oidcSub = claims.sub<br/>Set-Cookie: appshield_session
-        A-->>U: 302 → / (original URL)
-    end
+- **static** (`OIDC_ISSUER_URL`): taken from the config. Discovery runs on the first login.
+- **registrar** (`OIDC_REGISTRAR_URL`): obtained by `POST /register`
+  ([registrar.md](registrar.md)). The returned `redirect_uris` replace the configured public
+  origins.
 
-    rect rgb(232, 255, 232)
-        Note over U,N: All subsequent requests
-        U->>N: GET / (with cookie)
-        N->>A: auth_request /internal-auth-check
-        A-->>N: 200 (oidcSub matches)
-        N->>N: proxy_pass to backend
-    end
-```
+Everything after that is shared and does not know which source it came from: PKCE login, the
+callback, group checks, the end-session URL, back-channel logout, and the unavailable page.
+Failures are remembered for 5 s. Before each login the gate checks that the provider still
+serves its discovery document. If it does not, the registration is forgotten and redone on the
+next login.
 
-### What's cached where
+A back-channel client is built when an internal issuer is known (`internal_issuer_url` from the
+registrar, or `OIDC_INTERNAL_ISSUER_URL`). It sends only the gate's own calls to that address,
+for every URL under the issuer. Every URL string, and so every `iss` check and browser redirect,
+stays public.
 
-| State | Location | Lifetime |
-|---|---|---|
-| OIDC client (`{client_id, client_secret}`) | `clients.d/myapp.yml` + `clients.d/myapp.secret` on host | Persists across restarts. Idempotent re-registration returns the same secret. |
-| OIDC client instance (`openid-client.Client`) | `auth-service` in-memory | Cleared on container restart. First login after restart triggers re-registration (no-op on the script side, just a fetch round-trip). |
-| Session cookie | `auth-service` in-memory `sessions` dict | Cleared on container restart. Browser gets a fresh redirect-to-login on next request. |
-| Authelia session | Authelia-side cookie on `auth-${DOMAIN}` | Independent of app sessions. Drives Authelia SSO — re-entering an OIDC flow from a second app within the Authelia session inactivity window skips the login prompt. |
+## State on disk
 
-## Trust boundaries
+All state lives under `/data`, so a single volume covers it:
 
-1. **Public edge** — Caddy handles TLS and routes by subdomain. Anything inside `pcs` trusts that `X-Forwarded-Host` came from Caddy; if Caddy is ever bypassed, the redirect URI validation downstream becomes the only defense.
-2. **pcs network, public services** — Authelia and every hash-lock sidecar. Mutually reachable. An app-level RCE can reach them, so they assume hostile peers on the network (hence the PTR-based attestation on the registrar rather than "trust any caller on pcs").
-3. **pcs network, private services** — `auth-registrar` and app backends. Not Caddy-labelled; not reachable from outside pcs. Backends are additionally firewalled behind their hash-lock sidecar at the routing layer (Caddy only labels the sidecar's container name, not the backend's).
-4. **Host** — the `auth-registrar` container mounts the Docker socket and `/DATA/AppData/yundera/auth`. This is the concentrated-risk surface: one audited container can invoke `docker run` and write Authelia's config. Everything else stays unprivileged.
+| Path | Content |
+|---|---|
+| `sessions.json` | Gate sessions: password-hash binding, OIDC `sub`/`sid`/claims, ID token |
+| `oauth/jwks.json` | Broker signing key (mode 0600). If it exists but cannot be read, the gate refuses to boot rather than rotate it. |
+| `oauth/<Model>/<id>.json` | Broker clients, refresh tokens, codes and requests, swept every 30 min |
 
-Redirect URI validation is the second line of defense if attestation is ever wrong: the registrar requires the first DNS label of every `redirect_uri` to equal the attested `client_id` or start with `client_id-`. See [mesh-router-auth/src/validation.ts](../../yundera-root/packages/mesh-router-root/mesh-router-auth/src/validation.ts) — the tests cover the typosquat cases (`myapp2.*` rejected).
-
-## Identity propagation (IDENTITY_HEADERS)
-
-The gate forwards the authenticated identity to the backend under the conventional
-forward-auth names (`Remote-User`/`-Name`/`-Email`/`-Groups`, plus the `X-Forwarded-*` and
-`X-Auth-Request-*` aliases), and optionally as `X-AppShield-Assertion`, a per-request HS256
-JWT signed with a secret shared between gate and backend. On by default; `IDENTITY_HEADERS:
-"off"` disables forwarding. Full contract in [../README.md](../README.md#identity-propagation).
-
-The boundary this changes:
-
-- nginx overwrites the entire identity header set on **every** proxied location — the
-  authenticated one, the `ALLOWED_PATHS` / `ALLOWED_EXTENSIONS` bypasses, the hash-content
-  path, and the OAuth resource path. A client-supplied `Remote-User` therefore never reaches
-  a backend, on any path, with the feature on or off. This matters more now that the names
-  are the conventional ones: an app configured for proxy auth will act on them.
-- That guarantee stops at the gate's own socket. Boundary 3 below says backends are
-  "firewalled behind their sidecar **at the routing layer**" — Caddy will not route to
-  them, but every container on `pcs` can still dial them directly. Plain headers are
-  consequently only sound for apps where reaching the backend directly is not a meaningful
-  escalation. Where it is — an app that can reboot the box or open a shell — the backend
-  must verify the signed assertion rather than read the plain headers.
-- `OIDC_REQUIRED_GROUPS` moves a first slice of *authorization* into the gate. It applies
-  to interactive OIDC identities only; hash and OAuth callers are unaffected by design.
-- `POST /nhl-auth/sessions/revoke` (enabled by `IDENTITY_ASSERTION_SECRET`) lets the backend
-  end sessions it has invalidated — the gate-side equivalent of settings-center-app's
-  per-account session epoch. Authorized by an HS256 control token on `aud=appshield-control`,
-  deliberately a different audience from the identity assertions the gate hands out on every
-  request, so a leaked assertion is not a revocation credential.
-
-## Integration checklist for a new app
-
-To opt an app into OIDC auth:
-
-1. Compose the app with a hash-lock sidecar whose `container_name` matches the app name (mesh-router routing constraint).
-2. Attach the sidecar to the external `pcs` network so it can reach `auth-registrar`.
-3. Set `OIDC_REGISTRAR_URL: "http://auth-registrar:9092"` on the sidecar. That single env var enables OIDC — no other secrets to inject, the sidecar self-registers.
-
-See the "OIDC via Yundera Authelia" example in [../README.md](../README.md) for a complete compose snippet.
-
-## Known limitations
-
-- **OIDC mode currently supersedes** hash and credentials modes. Mixing (e.g. "hash-param for dashboard quick-access, OIDC for real users") is on the roadmap but not implemented.
-- **Redirect URI updates** are not handled by the underlying `register-oidc-client.sh` script — an app that changes its canonical hostname requires manual cleanup of `clients.d/<id>.{yml,secret}` before the next registration. Tracked for a `--force` patch in template-root.
-- ~~**Session persistence** is in-memory.~~ Fixed in 2.0.6: sessions are written through to `SESSIONS_FILE` (default `/data/sessions.json`) and survive container recreates when `/data` is mounted.
-- **Identity is forwarded, not enforced end-to-end.** The gate tells the backend who the caller is; nothing stops a *different* container on `pcs` from talking to that backend directly. The signed assertion makes such a forgery detectable, but only for backends that actually verify it.
-- **Container name is the OIDC client id**, which means re-deploying an app under a different container name creates an orphan OIDC client entry. De-registration on uninstall is a nice-to-have not yet wired up.
+Both formats are unchanged since 2.x, so an upgrade logs nobody out and keeps every OAuth client.

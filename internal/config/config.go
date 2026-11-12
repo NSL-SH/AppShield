@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yundera/appshield/internal/forwarded"
 )
 
 // AuthMode is how the gate decides who gets in. AUTH_HASH was removed in 3.0,
@@ -26,13 +28,27 @@ const (
 	AuthOIDC        AuthMode = "oidc_only"
 )
 
+// OIDCSource is where the OIDC client credentials come from.
+type OIDCSource string
+
+const (
+	// OIDCRegistrar: the gate registers itself with a registrar on first login
+	// and is handed its client id, secret and issuer (zero configuration inside
+	// a Yundera mesh stack). See docs/registrar.md.
+	OIDCRegistrar OIDCSource = "registrar"
+	// OIDCStatic: the operator registered the client at the identity provider
+	// and passes its credentials in the environment.
+	OIDCStatic OIDCSource = "static"
+)
+
 // Paths the gate serves itself. A bypass rule may never shadow one of these:
 // in 2.x an ALLOWED_PATHS entry compiled to a regex that outranked the plain
 // prefix locations, so ALLOWED_PATHS=login silently sent the login page to the
 // backend. 3.0 rejects that at boot instead of misrouting at request time.
-var reservedPaths = []string{"health", "login", "nhl-auth", "AppShield"}
+// (/login stopped being a gate path in 4.0; the form lives at /AppShield/login.)
+var reservedPaths = []string{"health", "nhl-auth", "AppShield"}
 
-// Matches nginx's own hostname validation from entrypoint.sh:19-22.
+// Matches nginx's own hostname validation from the 2.x entrypoint.
 var backendHostRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 // Config is fully derived at boot and never mutated afterwards, with the single
@@ -57,12 +73,20 @@ type Config struct {
 	Mode            AuthMode
 	Username        string
 	Password        string
-	PasswordHash    string // sha256(PASSWORD + USERNAME), matches app.js:150
+	PasswordHash    string // sha256(PASSWORD + USERNAME), as 2.x computed it
 	SessionDuration time.Duration
 	SessionsFile    string
 
 	// OIDC relying party
-	RegistrarURL         string
+	OIDCSource           OIDCSource // set only when Mode == AuthOIDC
+	RegistrarURL         string     // OIDCRegistrar
+	IssuerURL            string     // OIDCStatic
+	ClientID             string     // OIDCStatic
+	ClientSecret         string     // OIDCStatic
+	InternalIssuerURL    string     // OIDCStatic, optional
+	Scopes               []string
+	UsernameClaim        string // "" = preferred_username, then email, then sub
+	GroupsClaim          string // dotted path into the ID token, default "groups"
 	RequiredGroups       []string
 	AppName              string
 	RedirectHostSuffixes []string
@@ -73,6 +97,9 @@ type Config struct {
 	// issuer, baked into every token already signed and every discovery
 	// document a remote client has cached. Moving it invalidates all of them.
 	CanonicalOrigin string
+
+	// Forwarding headers are believed only from these peers.
+	TrustedProxies *forwarded.Trust
 
 	// Identity propagation
 	IdentityHeaders bool
@@ -85,7 +112,6 @@ type Config struct {
 	OAuthScope         string
 	OAuthDataDir       string
 	OAuthProtectedPath string
-	OAuthLegacySweep   bool
 
 	// Unauthenticated bypasses
 	AllowedPaths          []string
@@ -153,19 +179,46 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 
 	// --- OIDC relying party ---
 	c.RegistrarURL = strings.TrimRight(strings.TrimSpace(getenv("OIDC_REGISTRAR_URL")), "/")
+	c.IssuerURL = strings.TrimRight(strings.TrimSpace(getenv("OIDC_ISSUER_URL")), "/")
+	c.ClientID = strings.TrimSpace(getenv("OIDC_CLIENT_ID"))
+	if c.ClientSecret, err = secret(getenv, "OIDC_CLIENT_SECRET"); err != nil {
+		return nil, nil, err
+	}
+	c.InternalIssuerURL = strings.TrimRight(strings.TrimSpace(getenv("OIDC_INTERNAL_ISSUER_URL")), "/")
+	c.UsernameClaim = strings.TrimSpace(getenv("OIDC_USERNAME_CLAIM"))
+	c.GroupsClaim = def(strings.TrimSpace(getenv("OIDC_GROUPS_CLAIM")), "groups")
 	c.RequiredGroups = csv(getenv("OIDC_REQUIRED_GROUPS"), false)
+
+	// The public host set. PUBLIC_URL states it outright; without it, the
+	// registrar-mode convention derives `<app>-<suffix>` hosts from the
+	// container name, and the registrar's answer replaces that guess anyway.
+	publicURLs, err := origins(getenv("PUBLIC_URL"))
+	if err != nil {
+		return nil, nil, err
+	}
 	c.AppName = strings.ToLower(def(getenv("APP_NAME"), hostname))
 	c.RedirectHostSuffixes = csv(getenv("REDIRECT_HOST_SUFFIXES"), true)
-	if c.AppName != "" {
+	if len(publicURLs) > 0 {
+		for _, o := range publicURLs {
+			u, _ := url.Parse(o)
+			c.AppHosts = append(c.AppHosts, u.Host)
+		}
+		c.AllowedOrigins = publicURLs
+	} else if c.AppName != "" {
 		for _, s := range c.RedirectHostSuffixes {
 			c.AppHosts = append(c.AppHosts, strings.ToLower(c.AppName+"-"+s))
 		}
+		for _, h := range c.AppHosts {
+			c.AllowedOrigins = append(c.AllowedOrigins, "https://"+h)
+		}
 	}
-	for _, h := range c.AppHosts {
-		c.AllowedOrigins = append(c.AllowedOrigins, "https://"+h)
+	if len(c.AllowedOrigins) > 0 {
+		c.CanonicalOrigin = c.AllowedOrigins[0]
 	}
-	if len(c.AppHosts) > 0 {
-		c.CanonicalOrigin = "https://" + c.AppHosts[0]
+
+	// --- trusted proxies ---
+	if c.TrustedProxies, err = forwarded.Parse(getenv("TRUSTED_PROXIES")); err != nil {
+		return nil, nil, err
 	}
 
 	// --- identity propagation ---
@@ -175,17 +228,16 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	if err != nil {
 		return nil, nil, fmt.Errorf("IDENTITY_ASSERTION_TTL_SECONDS: %w", err)
 	}
-	if ttl < 5 { // floor, matching app.js:53-56
+	if ttl < 5 { // floor, as in 2.x
 		ttl = 5
 	}
 	c.AssertionTTL = time.Duration(ttl * float64(time.Second))
 
-	// --- OAuth broker. MCP_OAUTH_RESOURCE is a back-compat alias only. ---
-	c.OAuthResource = strings.TrimSpace(def(getenv("OAUTH_RESOURCE"), getenv("MCP_OAUTH_RESOURCE")))
+	// --- OAuth broker ---
+	c.OAuthResource = strings.TrimSpace(getenv("OAUTH_RESOURCE"))
 	c.OAuthEnabled = c.OAuthResource != ""
 	c.OAuthScope = def(getenv("OAUTH_SCOPE"), "access")
 	c.OAuthDataDir = def(getenv("OAUTH_DATA_DIR"), "/data/oauth")
-	c.OAuthLegacySweep = truthy(getenv("OAUTH_LEGACY_SWEEP"))
 	c.OAuthProtectedPath = "/"
 	if c.OAuthEnabled {
 		u, err := url.Parse(c.OAuthResource)
@@ -199,8 +251,8 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		// with sed, once in JS via new URL().pathname — and the two could
 		// disagree. One derivation now, so they cannot.
 		if c.CanonicalOrigin == "" {
-			warns = append(warns, "OAUTH_RESOURCE is set but no APP_NAME/REDIRECT_HOST_SUFFIXES could be resolved; "+
-				"falling back to the resource origin as the OAuth issuer")
+			warns = append(warns, "OAUTH_RESOURCE is set but no PUBLIC_URL (or APP_NAME/REDIRECT_HOST_SUFFIXES) "+
+				"could be resolved; falling back to the resource origin as the OAuth issuer")
 			c.CanonicalOrigin = u.Scheme + "://" + u.Host
 		}
 	}
@@ -215,17 +267,53 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	c.Debug = truthy(getenv("DEBUG"))
 
 	// --- mode derivation. OIDC wins outright; it does not compose with
-	// USER/PASSWORD, matching entrypoint.sh:129-138. ---
+	// USER/PASSWORD, as in 2.x. ---
 	switch {
+	case c.RegistrarURL != "" && c.IssuerURL != "":
+		return nil, warns, fmt.Errorf("OIDC_REGISTRAR_URL and OIDC_ISSUER_URL are both set; " +
+			"choose one: the registrar hands out client credentials, OIDC_ISSUER_URL means you bring your own")
 	case c.RegistrarURL != "":
-		c.Mode = AuthOIDC
-		if c.Username != "" && c.Password != "" {
-			warns = append(warns, "USER/PASSWORD are ignored: OIDC_REGISTRAR_URL selects OIDC mode")
+		c.Mode, c.OIDCSource = AuthOIDC, OIDCRegistrar
+		if c.ClientID != "" || c.ClientSecret != "" {
+			warns = append(warns, "OIDC_CLIENT_ID/OIDC_CLIENT_SECRET are ignored: the registrar issues the client")
+		}
+	case c.IssuerURL != "":
+		c.Mode, c.OIDCSource = AuthOIDC, OIDCStatic
+		if err := c.validateStatic(); err != nil {
+			return nil, warns, err
 		}
 	case c.Username != "" && c.Password != "":
 		c.Mode = AuthCredentials
 	default:
 		c.Mode = AuthNone
+	}
+	if c.Mode == AuthOIDC && c.Username != "" && c.Password != "" {
+		warns = append(warns, "USER/PASSWORD are ignored: OIDC is enabled")
+	}
+	if c.Mode != AuthOIDC && (c.ClientID != "" || c.ClientSecret != "") {
+		warns = append(warns, "OIDC_CLIENT_ID/OIDC_CLIENT_SECRET are set but OIDC_ISSUER_URL is not — OIDC is off")
+	}
+
+	// Scopes. The registrar-backed provider (Dex) issues a groups claim on
+	// request, so that mode keeps asking for it; a provider of your own may
+	// reject a scope it does not know (Google does), so static mode does not.
+	scopes := strings.FieldsFunc(getenv("OIDC_SCOPES"), func(r rune) bool { return r == ',' || r == ' ' })
+	if len(scopes) == 0 {
+		scopes = []string{"openid", "profile", "email"}
+		if c.OIDCSource == OIDCRegistrar {
+			scopes = append(scopes, "groups")
+		}
+	}
+	if !contains(scopes, "openid") {
+		scopes = append([]string{"openid"}, scopes...)
+	}
+	c.Scopes = scopes
+
+	// The broker grants tokens to the account behind a live SSO session; with
+	// no SSO there is no account, and every authorization would dead-end.
+	if c.OAuthEnabled && c.Mode != AuthOIDC {
+		return nil, warns, fmt.Errorf("OAUTH_RESOURCE requires OIDC (OIDC_ISSUER_URL or OIDC_REGISTRAR_URL): " +
+			"the broker issues tokens on behalf of an SSO-authenticated account")
 	}
 
 	// --- removed settings. Each warns; each refuses the boot if it was the
@@ -238,6 +326,8 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		{"AUTH_HASH_FILE", "removed in 3.0 along with AUTH_HASH"},
 		{"CREDENTIAL_VALIDATE_URL", "removed in 2.0.8; the CasaOS bridge it delegated to is retired"},
 		{"CREDENTIAL_CACHE_TTL_SECONDS", "removed in 2.0.8"},
+		{"MCP_OAUTH_RESOURCE", "removed in 4.0; use OAUTH_RESOURCE (same value)"},
+		{"OAUTH_LEGACY_SWEEP", "removed in 4.0; delete the 2.x oauth/{AccessToken,Session,Grant,Interaction,DeviceCode} directories by hand"},
 	}
 	sawRemovedAuth := false
 	for _, r := range removed {
@@ -262,6 +352,10 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	if len(c.RequiredGroups) > 0 && c.Mode != AuthOIDC {
 		warns = append(warns, "OIDC_REQUIRED_GROUPS is set but OIDC is not enabled — it will not be enforced")
 	}
+	if len(c.RequiredGroups) > 0 && c.Mode == AuthOIDC && c.GroupsClaim == "groups" && !contains(c.Scopes, "groups") {
+		warns = append(warns, "OIDC_REQUIRED_GROUPS is set but OIDC_SCOPES does not request \"groups\"; "+
+			"unless your provider sends the groups claim anyway, every login will be refused")
+	}
 	if c.Mode == AuthNone && !c.OAuthEnabled {
 		warns = append(warns, "no authentication configured — every request will be proxied straight through")
 	}
@@ -269,7 +363,93 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	return c, warns, nil
 }
 
+// validateStatic checks a bring-your-own-client configuration is complete.
+// Each missing piece would otherwise surface as a confusing failure on the
+// first login rather than at boot.
+func (c *Config) validateStatic() error {
+	if err := absHTTP("OIDC_ISSUER_URL", c.IssuerURL); err != nil {
+		return err
+	}
+	if c.InternalIssuerURL != "" {
+		if err := absHTTP("OIDC_INTERNAL_ISSUER_URL", c.InternalIssuerURL); err != nil {
+			return err
+		}
+	}
+	if c.ClientID == "" {
+		return fmt.Errorf("OIDC_ISSUER_URL is set but OIDC_CLIENT_ID is not")
+	}
+	if c.ClientSecret == "" {
+		return fmt.Errorf("OIDC_ISSUER_URL is set but neither OIDC_CLIENT_SECRET nor OIDC_CLIENT_SECRET_FILE is")
+	}
+	if len(c.AllowedOrigins) == 0 {
+		return fmt.Errorf("OIDC_ISSUER_URL is set but PUBLIC_URL is not: the gate needs its public address " +
+			"to build the redirect URI you registered at the provider (PUBLIC_URL + /AppShield/sso/callback)")
+	}
+	return nil
+}
+
 // --- parsing helpers ---
+
+// readFile is swapped out by tests.
+var readFile = os.ReadFile
+
+// secret reads KEY, or the file named by KEY_FILE (the Docker secrets
+// convention). Setting both is ambiguous and refused.
+func secret(getenv func(string) string, key string) (string, error) {
+	v := strings.TrimSpace(getenv(key))
+	path := strings.TrimSpace(getenv(key + "_FILE"))
+	switch {
+	case v != "" && path != "":
+		return "", fmt.Errorf("%s and %s_FILE are both set; choose one", key, key)
+	case path != "":
+		raw, err := readFile(path)
+		if err != nil {
+			return "", fmt.Errorf("%s_FILE: %w", key, err)
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	return v, nil
+}
+
+// origins parses PUBLIC_URL: comma-separated absolute http(s) origins. A path
+// is tolerated only if it is "/", since the gate always sits at the root of
+// its host.
+func origins(v string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range csv(v, false) {
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return nil, fmt.Errorf("PUBLIC_URL entry %q must be an absolute http(s) URL such as https://app.example.com", raw)
+		}
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("PUBLIC_URL entry %q must be an origin, without a path: AppShield serves the whole host", raw)
+		}
+		o := strings.ToLower(u.Scheme + "://" + u.Host)
+		if !seen[o] {
+			seen[o] = true
+			out = append(out, o)
+		}
+	}
+	return out, nil
+}
+
+func absHTTP(key, v string) error {
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s %q must be an absolute http(s) URL", key, v)
+	}
+	return nil
+}
+
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
 
 func def(v, fallback string) string {
 	if strings.TrimSpace(v) == "" {
@@ -395,7 +575,7 @@ func csv(v string, lower bool) []string {
 // bypassPaths normalises ALLOWED_PATHS the way 2.x did (strip surrounding
 // slashes and spaces) but treats the result as a literal path prefix rather
 // than splicing it into a regex, closing the config-injection hole at
-// entrypoint.sh:422 where an unescaped `.*` became an unbounded bypass.
+// in the 2.x entrypoint, where an unescaped `.*` became an unbounded bypass.
 func bypassPaths(v string) ([]string, error) {
 	var out []string
 	for _, p := range csv(v, false) {

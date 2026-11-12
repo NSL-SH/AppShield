@@ -35,12 +35,12 @@ const (
 // files are cleaned up when the grant is revoked.
 var expiringModels = []string{modelRefreshToken, modelAuthCode, modelAuthRequest, modelRegistrationT}
 
-// legacyModels are 2.x directories 3.0 no longer writes. They are left alone
-// unless OAUTH_LEGACY_SWEEP is set, so a rollback to the Node image still finds
-// its state intact.
-var legacyModels = []string{"AccessToken", "Session", "Grant", "Interaction", "DeviceCode"}
+// 2.x also wrote AccessToken, Session, Grant, Interaction and DeviceCode
+// directories. 3.x and later never read them; they are inert and can be
+// deleted by hand (docs/upgrading.md).
 
-// document is the on-disk envelope, matching oauthFileAdapter.js.
+// document is the on-disk envelope, the one the 2.x Node broker wrote, so its
+// clients and refresh tokens are still readable.
 type document struct {
 	Payload   json.RawMessage `json:"payload"`
 	ExpiresAt int64           `json:"expiresAt"` // ms since epoch, 0 = no expiry
@@ -303,13 +303,9 @@ func (s *store) revokeGrant(grantID string) int {
 // sweep removes expired documents. 2.x expired lazily on read only, so a
 // document nobody looked up again stayed on disk for ever and the directory
 // grew without bound.
-func (s *store) sweep(includeLegacy bool) int {
-	models := append([]string{}, expiringModels...)
-	if includeLegacy {
-		models = append(models, legacyModels...)
-	}
+func (s *store) sweep() int {
 	var n int
-	for _, model := range models {
+	for _, model := range expiringModels {
 		entries, err := os.ReadDir(filepath.Join(s.dir, model))
 		if err != nil {
 			continue
@@ -345,7 +341,7 @@ func (s *store) sweep(includeLegacy bool) int {
 	return n
 }
 
-func (s *store) sweepEvery(d time.Duration, includeLegacy bool, stop <-chan struct{}) {
+func (s *store) sweepEvery(d time.Duration, stop <-chan struct{}) {
 	t := time.NewTicker(d)
 	defer t.Stop()
 	for {
@@ -353,7 +349,7 @@ func (s *store) sweepEvery(d time.Duration, includeLegacy bool, stop <-chan stru
 		case <-stop:
 			return
 		case <-t.C:
-			if n := s.sweep(includeLegacy); n > 0 {
+			if n := s.sweep(); n > 0 {
 				log.Printf("[oauth] swept %d expired document(s)", n)
 			}
 		}
