@@ -95,7 +95,7 @@ func (g *Gate) handleRevoke(w http.ResponseWriter, r *http.Request) {
 			}
 			return sess.Claims != nil && sess.Claims.Sub == req.Sub
 		case req.User != "":
-			return sess.Claims != nil && sess.Claims.User == req.User
+			return sess.User == req.User || (sess.Claims != nil && sess.Claims.User == req.User)
 		}
 		return false
 	})

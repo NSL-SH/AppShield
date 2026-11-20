@@ -374,6 +374,30 @@ func TestIssuerChangeRefusesToStart(t *testing.T) {
 	}
 }
 
+// A platform that lists every address in PUBLIC_URL puts its primary first,
+// and the primary can change. The recorded issuer stays while it is still one
+// of the gate's origins, so no token is invalidated.
+func TestIssuerKeptWhileStillAnOrigin(t *testing.T) {
+	h := newHarness(t) // records https://beacon-example.com
+	kv := map[string]string{
+		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
+		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092",
+		"PUBLIC_URL":     "https://beacon.example.com,https://beacon-example.com",
+		"OAUTH_DATA_DIR": h.dir,
+	}
+	cfg, _, err := config.Load(func(k string) string { return kv[k] }, "beacon")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, h.sessions, time.Now)
+	if err != nil {
+		t.Fatalf("refused although the old issuer is still served: %v", err)
+	}
+	if s.issuer != "https://beacon-example.com" {
+		t.Errorf("issuer = %s, want the recorded one", s.issuer)
+	}
+}
+
 // --- registration --------------------------------------------------------
 
 func TestDynamicRegistration(t *testing.T) {

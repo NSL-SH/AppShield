@@ -1,5 +1,20 @@
 # Upgrading
 
+## 4.1 → 4.2
+
+No change is required, and nobody is logged out.
+
+- **The session cookie has a name per gate:** `appshield_session_<8 hex>`, derived from
+  `APP_NAME`. Gates on one host and different ports no longer overwrite each other's sessions. A
+  4.1 `appshield_session` cookie is still read, and it is cleared on sign-out. To keep a fixed
+  name, set `SESSION_COOKIE_NAME`.
+- **`USERS_FILE`** adds several bcrypt accounts in htpasswd format, alone or beside `PASSWORD`.
+- The revocation API's `{"user": "…"}` also matches `USERS_FILE` sessions.
+- **The OAuth issuer survives a change of primary address.** A gate with `OAUTH_RESOURCE`
+  used to refuse to start when its first `PUBLIC_URL` moved. It now keeps the issuer recorded
+  in `OAUTH_DATA_DIR/issuer` as long as that origin is still listed, so existing tokens and
+  clients stay valid. It still refuses when the old origin is gone.
+
 ## 4.0 → 4.1
 
 - **A gate with no authentication no longer runs open.** It generates a password into

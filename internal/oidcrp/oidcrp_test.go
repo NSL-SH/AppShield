@@ -516,7 +516,7 @@ func TestCallbackCreatesSessionAndRedirects(t *testing.T) {
 	}
 
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].Name != session.CookieName {
+	if len(cookies) != 1 || !strings.HasPrefix(cookies[0].Name, session.CookieName+"_") {
 		t.Fatalf("cookies = %+v", cookies)
 	}
 	c := cookies[0]

@@ -19,6 +19,7 @@ import (
 	"github.com/yundera/appshield/internal/proxy"
 	"github.com/yundera/appshield/internal/routes"
 	"github.com/yundera/appshield/internal/session"
+	"github.com/yundera/appshield/internal/users"
 	"github.com/yundera/appshield/web"
 )
 
@@ -53,6 +54,8 @@ type Deps struct {
 	Bearer   BearerVerifier
 	Logout   Logouter
 	SSO      SSOStatus
+	// Users is USERS_FILE, nil when unset.
+	Users *users.File
 }
 
 type Gate struct {
@@ -115,11 +118,7 @@ const (
 )
 
 func (g *Gate) sessionIdentity(r *http.Request) (identity.Identity, outcome) {
-	c, err := r.Cookie(session.CookieName)
-	if err != nil {
-		return identity.Identity{}, outcomeAnonymous
-	}
-	sess, ok := g.Sessions.Get(c.Value)
+	sid, _, sess, ok := g.Sessions.FromRequest(r, g.Cfg.CookieName)
 	if !ok {
 		return identity.Identity{}, outcomeAnonymous
 	}
@@ -130,7 +129,7 @@ func (g *Gate) sessionIdentity(r *http.Request) (identity.Identity, outcome) {
 		// against a group requirement. Delete it so the user re-authenticates,
 		// rather than dead-ending them on a 403 they can do nothing about.
 		if len(g.Cfg.RequiredGroups) > 0 && sess.Claims == nil {
-			g.Sessions.Delete(c.Value)
+			g.Sessions.Delete(sid)
 			return identity.Identity{}, outcomeAnonymous
 		}
 		id := identity.Identity{Method: identity.MethodOIDC, Sub: sess.OIDCSub}
@@ -144,11 +143,23 @@ func (g *Gate) sessionIdentity(r *http.Request) (identity.Identity, outcome) {
 		}
 		return id, outcomeAllowed
 
+	case sess.PasswordHash != "" && sess.User != "":
+		// A USERS_FILE account: it must still exist with the same password.
+		var current string
+		if g.Users != nil {
+			current, _ = g.Users.Binding(sess.User)
+		}
+		if current == "" || subtle.ConstantTimeCompare([]byte(sess.PasswordHash), []byte(current)) != 1 {
+			g.Sessions.Delete(sid)
+			return identity.Identity{}, outcomeAnonymous
+		}
+		return identity.Identity{Method: identity.MethodPassword, User: sess.User}, outcomeAllowed
+
 	case sess.PasswordHash != "":
 		// The password may have changed since the session was minted (the
 		// container restarts with a new PASSWORD); such sessions must die.
-		if subtle.ConstantTimeCompare([]byte(sess.PasswordHash), []byte(g.Cfg.PasswordHash)) != 1 {
-			g.Sessions.Delete(c.Value)
+		if g.Cfg.Password == "" || subtle.ConstantTimeCompare([]byte(sess.PasswordHash), []byte(g.Cfg.PasswordHash)) != 1 {
+			g.Sessions.Delete(sid)
 			return identity.Identity{}, outcomeAnonymous
 		}
 		return identity.Identity{Method: identity.MethodPassword, User: g.Cfg.Username}, outcomeAllowed
@@ -263,9 +274,8 @@ func (g *Gate) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(g.Cfg.Username)) == 1
-	passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(g.Cfg.Password)) == 1
-	if !userOK || !passOK || g.Cfg.Password == "" || !g.passwordAccepted(r) {
+	binding, account, ok := g.checkCredentials(user, pass)
+	if !ok || !g.passwordAccepted(r) {
 		// Constant floor on the response time, so a wrong username and a wrong
 		// password are indistinguishable and serial guessing is slow.
 		if d := failedLoginDelay - time.Since(started); d > 0 {
@@ -284,7 +294,8 @@ func (g *Gate) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	sess := &session.Session{
 		Expires:      g.Sessions.NewExpiry(ttl),
-		PasswordHash: g.Cfg.PasswordHash,
+		PasswordHash: binding,
+		User:         account,
 	}
 	id, err := g.Sessions.Create(sess)
 	if err != nil {
@@ -303,6 +314,30 @@ func (g *Gate) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, redirect, http.StatusFound)
 }
 
+// checkCredentials checks a login against PASSWORD and then USERS_FILE. It
+// returns the session binding and, for a USERS_FILE account, the account name
+// (empty for the PASSWORD user, whose binding is the config's).
+func (g *Gate) checkCredentials(user, pass string) (binding, account string, ok bool) {
+	if g.Cfg.Password != "" {
+		userOK := subtle.ConstantTimeCompare([]byte(user), []byte(g.Cfg.Username)) == 1
+		passOK := subtle.ConstantTimeCompare([]byte(pass), []byte(g.Cfg.Password)) == 1
+		if userOK && passOK {
+			return g.Cfg.PasswordHash, "", true
+		}
+	}
+	if g.Users != nil {
+		// The PASSWORD user's name is reserved for it: a file entry with the
+		// same name would otherwise be a second password for one identity.
+		if g.Cfg.Password != "" && user == g.Cfg.Username {
+			return "", "", false
+		}
+		if b, ok := g.Users.Verify(user, pass); ok {
+			return b, user, true
+		}
+	}
+	return "", "", false
+}
+
 func (g *Gate) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// Fetch-metadata CSRF guard. GET is deliberately supported because
 	// 403.html links here, so a token cannot be required; this rejects the
@@ -315,11 +350,12 @@ func (g *Gate) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var sess *session.Session
-	if c, err := r.Cookie(session.CookieName); err == nil {
-		sess, _ = g.Sessions.Get(c.Value)
-		g.Sessions.Delete(c.Value)
+	sid, name, found, ok := g.Sessions.FromRequest(r, g.Cfg.CookieName)
+	if ok {
+		sess = found
+		g.Sessions.Delete(sid)
 	}
-	http.SetCookie(w, g.expireCookie(r))
+	g.expireCookies(w, r, name)
 
 	// When the session came from the IdP, end that session too — otherwise
 	// every other app stays open for the rest of its TTL.
@@ -336,10 +372,11 @@ func (g *Gate) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (g *Gate) handleLoggedOut(w http.ResponseWriter, r *http.Request) {
 	// The OP sends the browser here after RP-initiated logout. Landing on "/"
 	// instead would start a fresh login and make logout look like a no-op.
-	if c, err := r.Cookie(session.CookieName); err == nil {
-		g.Sessions.Delete(c.Value)
+	sid, name, _, ok := g.Sessions.FromRequest(r, g.Cfg.CookieName)
+	if ok {
+		g.Sessions.Delete(sid)
 	}
-	http.SetCookie(w, g.expireCookie(r))
+	g.expireCookies(w, r, name)
 	g.signedOutPage(w, true)
 }
 
@@ -373,7 +410,7 @@ a{color:#60a5fa}
 // gate an unbreakable login loop because the browser will not send it back.
 func (g *Gate) cookie(r *http.Request, value string, ttl time.Duration) *http.Cookie {
 	return &http.Cookie{
-		Name:     session.CookieName,
+		Name:     g.Cfg.CookieName,
 		Value:    value,
 		Path:     "/",
 		HttpOnly: true,
@@ -384,11 +421,22 @@ func (g *Gate) cookie(r *http.Request, value string, ttl time.Duration) *http.Co
 	}
 }
 
-func (g *Gate) expireCookie(r *http.Request) *http.Cookie {
-	c := g.cookie(r, "", 0)
-	c.MaxAge = -1
-	c.Expires = time.Unix(0, 0)
-	return c
+// expireCookies clears this gate's cookie and, when the session arrived under
+// another name (a 4.1 `appshield_session`, or the gate's name before a rename),
+// that one too. Only a cookie whose value was a session of this gate is ever
+// named here, so a sibling gate's cookie on the same host is left alone.
+func (g *Gate) expireCookies(w http.ResponseWriter, r *http.Request, matched string) {
+	names := []string{g.Cfg.CookieName}
+	if matched != "" && matched != g.Cfg.CookieName {
+		names = append(names, matched)
+	}
+	for _, name := range names {
+		c := g.cookie(r, "", 0)
+		c.Name = name
+		c.MaxAge = -1
+		c.Expires = time.Unix(0, 0)
+		http.SetCookie(w, c)
+	}
 }
 
 // --- redirect safety -----------------------------------------------------

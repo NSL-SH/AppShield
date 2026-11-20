@@ -28,8 +28,9 @@ stopping it.
 |---|---|---|
 | `PASSWORD` / `PASSWORD_FILE` | — | Without OIDC: password mode. With OIDC: the break-glass fallback, accepted only while SSO is unavailable. `PASSWORD` is used verbatim; the `_FILE` form is trimmed. |
 | `USER` | `admin` | The username for the password |
+| `USERS_FILE` | — | Several accounts, one `user:hash` line each, as `htpasswd -nB <user>` writes them. Only bcrypt (`$2y$`, `$2b$`, `$2a$`) is accepted; any other line refuses the boot with its line number. Re-read within 2 s of a change, with no restart. Changing a user's password or removing the user ends that user's sessions, and a broken edit keeps the last good accounts. It works alone or beside `PASSWORD`, whose `USER` it can't redefine, and with OIDC it is a fallback like `PASSWORD`. Each user reaches the backend under their own name. |
 | `FALLBACK_SESSION_HOURS` | `12` | Lifetime of a session opened with the fallback password |
-| `AUTH_MODE` | — | `none` runs without authentication. Unset, a gate with neither OIDC nor `PASSWORD` **generates** a password into `password` next to `SESSIONS_FILE` (`/data/password`), keeps it across restarts, and logs it at every boot. `AUTH_MODE=none` combined with any authentication refuses to boot. |
+| `AUTH_MODE` | — | `none` runs without authentication. Unset, a gate with neither OIDC, `PASSWORD` nor `USERS_FILE` **generates** a password into `password` next to `SESSIONS_FILE` (`/data/password`), keeps it across restarts, and logs it at every boot. `AUTH_MODE=none` combined with any authentication refuses to boot. |
 
 ## OIDC: your own client
 
@@ -61,6 +62,7 @@ stopping it.
 |---|---|---|
 | `SESSION_DURATION_HOURS` | `720` | Lifetime of a gate session (decimals allowed) |
 | `SESSIONS_FILE` | `/data/sessions.json` | Where sessions are persisted. Mount `/data`. |
+| `SESSION_COOKIE_NAME` | `appshield_session_<8 hex>` | The cookie this gate writes. By default the suffix is derived from `APP_NAME` (the container hostname), so gates sharing a host on different ports keep separate sessions. The gate reads back its own name and any `appshield_session*` cookie whose value is one of its sessions, so a 4.1 cookie or a renamed container keeps the user signed in. Letters, digits, `_` and `-`. |
 
 ## Identity propagation
 

@@ -94,3 +94,28 @@ func TestPasswordFileAndUserDefault(t *testing.T) {
 		t.Errorf("FallbackSessionDuration = %s", c.FallbackSessionDuration)
 	}
 }
+
+func TestUsersFileIsPasswordModeAndFallback(t *testing.T) {
+	c, _ := load(t, base(map[string]string{"USERS_FILE": "/run/secrets/users"}))
+	if c.Mode != AuthCredentials || c.PasswordFile != "" {
+		t.Errorf("Mode=%q PasswordFile=%q: USERS_FILE alone is password mode, nothing generated", c.Mode, c.PasswordFile)
+	}
+	c, _ = load(t, base(map[string]string{"USERS_FILE": "/run/secrets/users", "OIDC_REGISTRAR_URL": "http://reg:9092"}))
+	if c.Mode != AuthOIDC || !c.PasswordFallback {
+		t.Errorf("Mode=%q fallback=%v: with OIDC the file is the break-glass fallback", c.Mode, c.PasswordFallback)
+	}
+	if _, _, err := Load(env(base(map[string]string{"USERS_FILE": "/x", "AUTH_MODE": "none"})), "myapp"); err == nil {
+		t.Error("USERS_FILE with AUTH_MODE=none must be refused")
+	}
+}
+
+func TestCookieName(t *testing.T) {
+	a, _ := load(t, base(map[string]string{"PASSWORD": "pw"}))
+	b, _, _ := Load(env(base(map[string]string{"PASSWORD": "pw"})), "otherapp")
+	if a.CookieName == b.CookieName || !strings.HasPrefix(a.CookieName, "appshield_session_") {
+		t.Errorf("names %q / %q, want distinct appshield_session_* per app", a.CookieName, b.CookieName)
+	}
+	if _, _, err := Load(env(base(map[string]string{"SESSION_COOKIE_NAME": "bad name;"})), "myapp"); err == nil {
+		t.Error("an invalid SESSION_COOKIE_NAME was accepted")
+	}
+}

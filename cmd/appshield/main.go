@@ -25,10 +25,11 @@ import (
 	"github.com/yundera/appshield/internal/proxy"
 	"github.com/yundera/appshield/internal/router"
 	"github.com/yundera/appshield/internal/session"
+	"github.com/yundera/appshield/internal/users"
 )
 
 // version is stamped at build time with -ldflags "-X main.version=...".
-var version = "4.1.0-dev"
+var version = "4.2.0"
 
 // sessionSweep reclaims memory held by sessions nobody returns for. Lookups
 // also expire lazily, so this is housekeeping rather than enforcement.
@@ -59,7 +60,14 @@ func run() error {
 		return err
 	}
 
-	banner(cfg)
+	var accounts *users.File
+	if cfg.UsersFile != "" {
+		if accounts, err = users.Load(cfg.UsersFile, time.Now); err != nil {
+			return err
+		}
+	}
+
+	banner(cfg, accounts)
 	if cfg.PasswordFile != "" {
 		// Printed on every boot, not only the first: docker logs are where an
 		// operator on a platform with no SSO will look for it, possibly weeks
@@ -87,7 +95,7 @@ func run() error {
 		Audience: cfg.AppName,
 	}
 
-	gate := authn.New(authn.Deps{Cfg: cfg, Sessions: sessions, Prop: prop})
+	gate := authn.New(authn.Deps{Cfg: cfg, Sessions: sessions, Prop: prop, Users: accounts})
 
 	gateMux := http.NewServeMux()
 	gate.RegisterRoutes(gateMux)
@@ -196,7 +204,7 @@ func tuneRuntime() {
 	debug.SetMemoryLimit(64 << 20)
 }
 
-func banner(c *config.Config) {
+func banner(c *config.Config, accounts *users.File) {
 	log.Printf("AppShield %s", version)
 	log.Printf("  mode            %s", c.Mode)
 	log.Printf("  backend         %s:%d", c.BackendHost, c.BackendPort)
@@ -221,7 +229,7 @@ func banner(c *config.Config) {
 		}
 		log.Printf("  scopes          %v", c.Scopes)
 		if c.PasswordFallback {
-			log.Printf("  password        fallback while SSO is unavailable (user %q, sessions %s)", c.Username, c.FallbackSessionDuration)
+			log.Printf("  password        fallback while SSO is unavailable (sessions %s)", c.FallbackSessionDuration)
 		}
 		if len(c.RequiredGroups) > 0 {
 			log.Printf("  required groups %v", c.RequiredGroups)
@@ -230,6 +238,13 @@ func banner(c *config.Config) {
 	if c.OAuthEnabled {
 		log.Printf("  oauth resource  %s (scope %q, protecting %s)", c.OAuthResource, c.OAuthScope, c.OAuthProtectedPath)
 	}
+	if c.Password != "" && c.PasswordFile == "" {
+		log.Printf("  password user   %q", c.Username)
+	}
+	if accounts != nil {
+		log.Printf("  users file      %s (%d account(s), re-read on change)", c.UsersFile, accounts.Count())
+	}
+	log.Printf("  session cookie  %s", c.CookieName)
 	log.Printf("  identity        %s", onOff(c.IdentityHeaders))
 	if c.AssertionSecret != "" {
 		log.Printf("  assertion       on (ttl %s)", c.AssertionTTL)

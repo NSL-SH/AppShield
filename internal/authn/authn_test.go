@@ -378,7 +378,7 @@ func TestSuccessfulLoginSetsSecureCookie(t *testing.T) {
 		t.Fatalf("got %d cookies, want 1", len(cookies))
 	}
 	c := cookies[0]
-	if c.Name != session.CookieName || c.Value == "" {
+	if c.Name != g.Cfg.CookieName || c.Name == session.CookieName || c.Value == "" {
 		t.Errorf("cookie = %+v", c)
 	}
 	if !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
@@ -482,9 +482,18 @@ func TestLogoutClearsSessionAndCookie(t *testing.T) {
 	if g.Sessions.Count() != 0 {
 		t.Error("the session survived logout")
 	}
+	// The session arrived under the pre-4.2 name, so both that cookie and the
+	// gate's own are expired.
 	cookies := rec.Result().Cookies()
-	if len(cookies) != 1 || cookies[0].MaxAge >= 0 {
-		t.Errorf("logout did not expire the cookie: %+v", cookies)
+	names := map[string]bool{}
+	for _, c := range cookies {
+		if c.MaxAge >= 0 {
+			t.Errorf("cookie %s not expired", c.Name)
+		}
+		names[c.Name] = true
+	}
+	if len(cookies) != 2 || !names[session.CookieName] || !names[g.Cfg.CookieName] {
+		t.Errorf("logout did not expire both cookies: %+v", cookies)
 	}
 }
 

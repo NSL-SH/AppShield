@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/yundera/appshield/internal/forwarded"
+	"github.com/yundera/appshield/internal/session"
 )
 
 // AuthMode is how the gate decides who gets in. AUTH_HASH was removed in 3.0,
@@ -53,6 +54,7 @@ var reservedPaths = []string{"health", "nhl-auth", "AppShield"}
 
 // Matches nginx's own hostname validation from the 2.x entrypoint.
 var backendHostRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+var cookieNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
 // Config is fully derived at boot and never mutated afterwards, with the single
 // documented exception of the OIDC relying party's allowed-origin set, which the
@@ -80,12 +82,17 @@ type Config struct {
 	// PasswordFile is set when no authentication was configured and AUTH_MODE
 	// is not "none": EnsurePassword then loads or generates the password there.
 	PasswordFile string
+	// UsersFile is USERS_FILE: htpasswd bcrypt accounts, loaded by main.
+	UsersFile string
 	// PasswordFallback: OIDC is on and a password is set too. The password is
 	// a break-glass key, accepted only while SSO is unavailable.
 	PasswordFallback        bool
 	FallbackSessionDuration time.Duration
 	SessionDuration         time.Duration
 	SessionsFile            string
+	// CookieName is the session cookie this gate writes (SESSION_COOKIE_NAME,
+	// or derived from AppName). See session.CookieNameFor.
+	CookieName string
 
 	// OIDC relying party
 	OIDCSource           OIDCSource // set only when Mode == AuthOIDC
@@ -189,6 +196,7 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		c.Username = "admin"
 	}
 	c.SetPassword(pw)
+	c.UsersFile = strings.TrimSpace(getenv("USERS_FILE"))
 	authMode := strings.ToLower(strings.TrimSpace(getenv("AUTH_MODE")))
 	if authMode != "" && authMode != "none" {
 		return nil, nil, fmt.Errorf("AUTH_MODE %q is not valid: the only value is \"none\" (leave it unset otherwise)", authMode)
@@ -226,6 +234,12 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		return nil, nil, err
 	}
 	c.AppName = strings.ToLower(def(getenv("APP_NAME"), hostname))
+	c.CookieName = strings.TrimSpace(getenv("SESSION_COOKIE_NAME"))
+	if c.CookieName == "" {
+		c.CookieName = session.CookieNameFor(c.AppName)
+	} else if !cookieNameRe.MatchString(c.CookieName) {
+		return nil, nil, fmt.Errorf("SESSION_COOKIE_NAME %q is not a valid cookie name (allowed: A-Z a-z 0-9 _ -)", c.CookieName)
+	}
 	c.RedirectHostSuffixes = csv(getenv("REDIRECT_HOST_SUFFIXES"), true)
 	if len(publicURLs) > 0 {
 		for _, o := range publicURLs {
@@ -311,17 +325,17 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		if err := c.validateStatic(); err != nil {
 			return nil, warns, err
 		}
-	case c.Password != "":
+	case c.Password != "" || c.UsersFile != "":
 		c.Mode = AuthCredentials
 	default:
 		c.Mode = AuthNone
 	}
-	if c.Mode == AuthOIDC && c.Password != "" {
+	if c.Mode == AuthOIDC && (c.Password != "" || c.UsersFile != "") {
 		c.PasswordFallback = true
 	}
 	if authMode == "none" && (c.Mode != AuthNone || c.OAuthEnabled) {
 		return nil, warns, fmt.Errorf("AUTH_MODE=none contradicts the authentication that is configured " +
-			"(OIDC, PASSWORD or OAUTH_RESOURCE); remove one or the other")
+			"(OIDC, PASSWORD, USERS_FILE or OAUTH_RESOURCE); remove one or the other")
 	}
 	if c.Mode != AuthOIDC && (c.ClientID != "" || c.ClientSecret != "") {
 		warns = append(warns, "OIDC_CLIENT_ID/OIDC_CLIENT_SECRET are set but OIDC_ISSUER_URL is not — OIDC is off")

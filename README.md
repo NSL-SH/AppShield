@@ -6,7 +6,7 @@ once AppShield has authenticated it, and the app is told who the user is through
 forward-auth headers.
 
 - **Sign-in:** single sign-on with any OpenID Connect provider (Keycloak, Authentik, Authelia,
-  Dex, Zitadel, Google, …) or a single username/password. The password can also serve as SSO's
+  Dex, Zitadel, Google, …), or usernames and passwords (one in the env, or an htpasswd file). The password can also serve as SSO's
   fallback, and a gate with nothing configured generates one rather than running open.
 - **Identity:** the user's name, email and groups reach the backend as `Remote-User` & co, with
   an optional signed assertion.
@@ -15,16 +15,19 @@ forward-auth headers.
 - **Runtime:** one static Go binary on `scratch`, about 14 MB, running unprivileged. It handles
   websockets, SSE and streaming out of the box.
 
-It is the gate used by every app on [Yundera](https://yundera.com) personal servers. There it
-configures itself through a registrar ([docs/registrar.md](docs/registrar.md)). Nothing in it
-depends on that platform.
+AppShield is a standalone tool. It needs no platform: one container in front of one app, with a
+password or with your own OpenID Connect provider, is the whole setup (both quick starts below).
+Platforms can also hand gates their SSO client automatically through a small registrar protocol.
+[Yundera](https://yundera.com) personal servers and [Maison](https://github.com/NSL-SH/Maison)
+stacks do this (see [Platform integration](#platform-integration-the-registrar)), but nothing in
+the gate depends on them.
 
 ## Quick start: password
 
 ```yaml
 services:
   myapp:                                   # the gate takes the public name
-    image: ghcr.io/yundera/appshield:4.0.0
+    image: ghcr.io/nsl-sh/appshield:4.2.0
     environment:
       BACKEND_HOST: myapp-backend
       BACKEND_PORT: "8080"
@@ -38,6 +41,25 @@ services:
 ```
 
 Put your TLS reverse proxy (Caddy, Traefik, nginx) in front of `myapp:80`.
+[docs/recipes.md](docs/recipes.md) has ready-made Caddy, Traefik and nginx setups.
+
+### Several people: a users file
+
+```yaml
+    environment:
+      USERS_FILE: /run/secrets/users         # instead of USER/PASSWORD, or beside them
+    volumes:
+      - ./users:/run/secrets/users:ro
+```
+
+```bash
+htpasswd -nB alice >> users     # one line per person; Apache's htpasswd, or:
+docker run --rm httpd:2.4-alpine htpasswd -nbB bob 'their-password' >> users
+```
+
+Each person signs in with their own name, which the backend receives as `Remote-User`. Edits
+apply within 2 seconds, with no restart. Removing a line, or changing a password, ends that
+person's sessions.
 
 ## Quick start: OpenID Connect
 
@@ -88,7 +110,7 @@ invisible to it.
 | `OIDC_ISSUER_URL` (+ client id/secret, `PUBLIC_URL`) | OIDC, your own client | Redirected to your provider |
 | `OIDC_REGISTRAR_URL` | OIDC, registrar-issued client | Redirected to the registrar's provider |
 | OIDC + `PASSWORD` | OIDC, with a break-glass password | SSO. The password is accepted only while SSO is unavailable. |
-| `PASSWORD` (`USER` defaults to `admin`) | Password | The login form at `/AppShield/login` |
+| `PASSWORD` (`USER` defaults to `admin`) and/or `USERS_FILE` | Password | The login form at `/AppShield/login` |
 | nothing | Password, **generated** | The login form. The password is created in `/data/password` and printed in the gate's log at every boot. |
 | `AUTH_MODE=none` | None | Proxied straight through |
 
@@ -121,8 +143,9 @@ take it from the environment:
       PASSWORD: "${APP_PASSWORD:-}"                   # fallback, or the only login without SSO
 ```
 
-- **Where the platform sets the variable** (a Yundera box sets it in Maison's system env), the app
-  gets SSO, with the password as its fallback.
+- **Where the platform sets the variable** (Maison writes it into the env it gives every app when
+  an auth stack with a registrar is present, as on a Yundera box), the app gets SSO, with the
+  password as its fallback.
 - **Where it doesn't** (plain CasaOS, a box with no auth stack), the same file yields a
   password-protected app. With no password either, the gate generates one.
 
@@ -190,9 +213,11 @@ Bypassed requests still have every identity header stripped. Paths under `/AppSh
 
 ## Sessions, sign-out and revocation
 
-- **Session cookie:** `appshield_session` is host-only, `HttpOnly`, `SameSite=Lax`, and `Secure`
+- **Session cookie:** `appshield_session_<8 hex>` (one name per gate, `SESSION_COOKIE_NAME` to
+  choose it) is host-only, `HttpOnly`, `SameSite=Lax`, and `Secure`
   when the request arrived over HTTPS. Its lifetime is `SESSION_DURATION_HOURS` (720 by default).
-  Sessions persist to `/data/sessions.json`. Changing `PASSWORD` kills every password session.
+  Sessions persist to `/data/sessions.json`. Changing `PASSWORD` kills every `PASSWORD`
+  session, and changing or removing a `USERS_FILE` entry kills that user's.
 - **Sign-out:** `/AppShield/logout` ends the gate session. If the provider advertises an
   `end_session_endpoint`, the browser is sent there too, so the provider session ends as well,
   and it comes back to `/AppShield/logged-out`. If the session's ID token no longer verifies
@@ -236,15 +261,22 @@ such as claude.ai or n8n authorize **as the SSO user**, then call that path with
 The broker requires OIDC, because a token is issued on behalf of an SSO account. The OAuth
 issuer is the first `PUBLIC_URL`, so don't change it once clients exist.
 
-## Running inside a Yundera mesh
+## Platform integration: the registrar
 
-On a Yundera box, set `OIDC_REGISTRAR_URL=http://auth-registrar:9092` and nothing else. On first
-login the gate registers itself with the auth-registrar and receives a client for the box's Dex.
-The registrar identifies the gate by its **container name** on the shared network, and that name
-must be the app's public subdomain (`myapp` for `myapp-alice.example.com`). The hostnames come
-from the registrar, with `APP_NAME` and `REDIRECT_HOST_SUFFIXES` only as a fallback guess. Any
-platform can provide the same zero-configuration path by implementing
-[the registrar protocol](docs/registrar.md).
+A platform that runs many gated apps can spare each one a hand-registered client. With
+`OIDC_REGISTRAR_URL` set and nothing else, the gate asks that registrar for a client on its first
+login. The registrar replies with a client id, a secret, the issuer, and the app's
+authoritative list of public hosts. The protocol is small and documented in
+[docs/registrar.md](docs/registrar.md), and any platform can implement it.
+
+The reference implementation is
+[mesh-router-auth](https://github.com/NSL-SH/mesh-auth), which registers clients in Dex.
+It is used by the mesh template that Yundera and NSL.SH boxes run
+(`OIDC_REGISTRAR_URL=http://auth-registrar:9092`). It identifies a gate by its **container name**
+on the shared Docker network, so in that deployment the gate's container name must be the app's
+public subdomain (`myapp` for `myapp-alice.example.com`). That is a property of the reference
+deployment, not of the protocol. The gate uses `APP_NAME` and `REDIRECT_HOST_SUFFIXES` only as a
+guess until the registrar answers.
 
 ## Limits
 
@@ -256,11 +288,16 @@ platform can provide the same zero-configuration path by implementing
 - **One backend per gate.**
 - **No built-in rate limiting.** A failed password login takes a constant 2 s, and that is the
   only throttle.
+- **Gates sharing a host** (`http://192.168.1.10:20000` and `:20001`) keep separate sessions as
+  long as their `APP_NAME`s differ, since 4.2. Browsers don't separate cookies by port, so each
+  gate's cookie still reaches its siblings, which ignore it. Before 4.2 they overwrote each other.
 
 ## More
 
 - [docs/configuration.md](docs/configuration.md): every environment variable
 - [docs/architecture.md](docs/architecture.md): how a request flows through the code
+- [docs/recipes.md](docs/recipes.md): Caddy, Traefik and nginx in front; Keycloak, Authentik,
+  Authelia, Dex and Google clients
 - [docs/registrar.md](docs/registrar.md): the registrar protocol
 - [docs/upgrading.md](docs/upgrading.md): upgrading from 3.x or 2.x
 
@@ -271,7 +308,7 @@ go test -race ./...
 docker build -t appshield:dev .
 ```
 
-GitHub Actions publishes `ghcr.io/yundera/appshield` for `linux/amd64` and `linux/arm64` on every
+GitHub Actions publishes `ghcr.io/nsl-sh/appshield` for `linux/amd64` and `linux/arm64` on every
 `v*` tag. Pin a version in your compose files.
 
 License: MIT.

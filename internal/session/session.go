@@ -8,19 +8,55 @@ package session
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
-// CookieName is the session cookie. Host-only by design (no Domain attribute),
-// so each app's gate holds its own session — which is precisely why OIDC
-// back-channel logout is needed to end them all at once.
+// CookieName is the session cookie's name before 4.2, and the prefix of every
+// name since. Cookies are host-only by design (no Domain attribute), so each
+// app's gate holds its own session — which is precisely why OIDC back-channel
+// logout is needed to end them all at once.
 const CookieName = "appshield_session"
+
+// CookieNameFor is the cookie a gate writes. Browsers scope cookies by host and
+// ignore the port, so gates sharing a host (`http://192.168.1.10:20000` and
+// `:20001`) used to overwrite each other's `appshield_session`. Each gate now
+// writes its own name, derived from its app name.
+func CookieNameFor(appName string) string {
+	if appName == "" {
+		return CookieName
+	}
+	sum := sha256.Sum256([]byte(appName))
+	return CookieName + "_" + hex.EncodeToString(sum[:4])
+}
+
+// FromRequest finds this store's session among the request's cookies. Any
+// cookie named `appshield_session` or `appshield_session_*`, or named exactly
+// `name`, is a candidate; the first whose value is a live session in this store
+// wins. Reading every candidate rather than only `name` is what keeps a 4.1
+// session (old name) and a renamed gate (new derived name) signed in, and a
+// sibling gate's cookie on the same host is simply not found here.
+//
+// It returns the session id and the name of the cookie that carried it.
+func (s *Store) FromRequest(r *http.Request, name string) (id, cookie string, sess *Session, ok bool) {
+	for _, c := range r.Cookies() {
+		if c.Name != name && c.Name != CookieName && !strings.HasPrefix(c.Name, CookieName+"_") {
+			continue
+		}
+		if sess, ok := s.Get(c.Value); ok {
+			return c.Value, c.Name, sess, true
+		}
+	}
+	return "", "", nil, false
+}
 
 // saveDebounce coalesces bursts of mutations into one write, matching the
 // 100 ms trailing-edge debounce of the 2.x auth service.
@@ -43,6 +79,9 @@ type Session struct {
 	Expires int64 `json:"expires"`
 
 	PasswordHash string `json:"passwordHash,omitempty"`
+	// User is set for a USERS_FILE login: the account, whose current entry
+	// PasswordHash must still match. Empty for a PASSWORD login.
+	User string `json:"user,omitempty"`
 
 	OIDCSub string  `json:"oidcSub,omitempty"`
 	Claims  *Claims `json:"claims,omitempty"`

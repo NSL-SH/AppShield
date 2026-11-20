@@ -6,7 +6,6 @@ import (
 	"net/url"
 
 	"github.com/yundera/appshield/internal/routes"
-	"github.com/yundera/appshield/internal/session"
 )
 
 // registerAdminRoutes mounts the small operator UI for inspecting and revoking
@@ -26,12 +25,7 @@ func (s *Server) registerAdminRoutes(mux *http.ServeMux) {
 // only needs to be someone who can already use the app.
 func (s *Server) requireHuman(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		c, err := r.Cookie(session.CookieName)
-		if err != nil {
-			http.Redirect(w, r, routes.SSOLogin+"?redirect="+url.QueryEscape(r.URL.EscapedPath()), http.StatusFound)
-			return
-		}
-		sess, ok := s.sessions.Get(c.Value)
+		_, _, sess, ok := s.sessions.FromRequest(r, s.cfg.CookieName)
 		if !ok || (sess.OIDCSub == "" && sess.PasswordHash == "") {
 			http.Redirect(w, r, routes.SSOLogin+"?redirect="+url.QueryEscape(r.URL.EscapedPath()), http.StatusFound)
 			return

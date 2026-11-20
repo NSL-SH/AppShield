@@ -2,13 +2,17 @@
 
 The registrar gives a gate **zero-configuration SSO**. With `OIDC_REGISTRAR_URL` set, the gate
 holds no client credentials. On its first login it asks the registrar for a client and receives
-an id, a secret and an issuer. The registrar is Yundera's `auth-registrar` (mesh-router-auth),
-which registers clients in Dex. Any platform can implement this protocol to offer the same thing.
+an id, a secret and an issuer. Any platform can implement this protocol to offer the same thing.
+
+This page has two parts. The `POST /register` contract below is the protocol, and it is all a
+gate relies on. The way a registrar decides who is calling, and which hosts that caller may
+claim, is up to each implementation. "Trust" describes how the reference implementation,
+[mesh-router-auth](https://github.com/NSL-SH/mesh-auth) (Dex backend), does it.
 
 With your own identity provider you do not need any of this: use `OIDC_ISSUER_URL`
 ([configuration.md](configuration.md)).
 
-## Trust
+## Trust (reference implementation)
 
 The registrar has to know **which app is calling** without the app holding a credential. The
 reference implementation attests the caller from the network. It takes the TCP source address

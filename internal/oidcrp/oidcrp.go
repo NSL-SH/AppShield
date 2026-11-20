@@ -675,7 +675,7 @@ func (c *Client) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     session.CookieName,
+		Name:     c.cfg.CookieName,
 		Value:    id,
 		Path:     "/",
 		HttpOnly: true,
