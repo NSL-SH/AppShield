@@ -81,7 +81,7 @@ func TestAnonymousIsRedirectedToLogin(t *testing.T) {
 }
 
 func TestOIDCModeRedirectsToSSO(t *testing.T) {
-	g := newGate(t, map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"})
+	g := newGate(t, map[string]string{"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"})
 	rec := httptest.NewRecorder()
 	g.Authenticate(rec, httptest.NewRequest("GET", "/x", nil), false)
 	if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, "/AppShield/sso/login?redirect=") {
@@ -162,7 +162,7 @@ func TestUnknownCookieIsAnonymous(t *testing.T) {
 }
 
 func TestOIDCSessionIdentity(t *testing.T) {
-	g := newGate(t, map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"})
+	g := newGate(t, map[string]string{"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"})
 	c := withSession(t, g, &session.Session{
 		Expires: testNow + 10_000,
 		OIDCSub: "sub-1",
@@ -186,7 +186,7 @@ func TestOIDCSessionIdentity(t *testing.T) {
 
 func TestRequiredGroupsAllowsMember(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OIDC_REGISTRAR_URL":   "http://reg:9092",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com",
 		"OIDC_REQUIRED_GROUPS": "admins,staff",
 	})
 	c := withSession(t, g, &session.Session{
@@ -202,7 +202,7 @@ func TestRequiredGroupsAllowsMember(t *testing.T) {
 
 func TestRequiredGroupsDeniesNonMemberWith403(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OIDC_REGISTRAR_URL":   "http://reg:9092",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com",
 		"OIDC_REQUIRED_GROUPS": "admins",
 	})
 	c := withSession(t, g, &session.Session{
@@ -224,7 +224,7 @@ func TestRequiredGroupsDeniesNonMemberWith403(t *testing.T) {
 // An identity that asserts no groups can never satisfy a requirement.
 func TestRequiredGroupsFailsClosedWithNoGroups(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OIDC_REGISTRAR_URL":   "http://reg:9092",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com",
 		"OIDC_REQUIRED_GROUPS": "admins",
 	})
 	c := withSession(t, g, &session.Session{
@@ -242,7 +242,7 @@ func TestRequiredGroupsFailsClosedWithNoGroups(t *testing.T) {
 // Deleting it forces re-auth instead of a 403 the user cannot act on.
 func TestUngradedLegacySessionIsDeletedNotForbidden(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OIDC_REGISTRAR_URL":   "http://reg:9092",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com",
 		"OIDC_REQUIRED_GROUPS": "admins",
 	})
 	c := withSession(t, g, &session.Session{Expires: testNow + 10_000, OIDCSub: "s"}) // no Claims
@@ -274,10 +274,10 @@ func (f fakeBearer) VerifyBearer(tok string) (string, bool) {
 
 func TestBearerTokenGrantsOAuthIdentity(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"OIDC_REGISTRAR_URL":     "http://reg:9092",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+		"APP_NAME":   "beacon",
+		"PUBLIC_URL": "https://beacon-x.example.com",
 	})
 	g.Bearer = fakeBearer{sub: "client-9"}
 
@@ -296,10 +296,10 @@ func TestBearerTokenGrantsOAuthIdentity(t *testing.T) {
 // JWT can share the header without one shadowing the other.
 func TestNonJWSBearerIsIgnored(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"OIDC_REGISTRAR_URL":     "http://reg:9092",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+		"APP_NAME":   "beacon",
+		"PUBLIC_URL": "https://beacon-x.example.com",
 	})
 	g.Bearer = fakeBearer{sub: "client-9"}
 	r := httptest.NewRequest("GET", "/mcp", nil)
@@ -313,10 +313,10 @@ func TestNonJWSBearerIsIgnored(t *testing.T) {
 // discovery instead.
 func TestOAuthProtectedPathChallengesWithResourceMetadata(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
-		"OIDC_REGISTRAR_URL":     "http://reg:9092",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"APP_NAME":        "beacon",
+		"PUBLIC_URL":      "https://beacon-x.example.com",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
 	})
 	rec := httptest.NewRecorder()
 	g.Authenticate(rec, httptest.NewRequest("GET", "/mcp", nil), true)
@@ -333,10 +333,10 @@ func TestOAuthProtectedPathChallengesWithResourceMetadata(t *testing.T) {
 // A browser hitting a non-protected path still gets the SSO redirect.
 func TestNonProtectedPathStillRedirects(t *testing.T) {
 	g := newGate(t, map[string]string{
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
-		"OIDC_REGISTRAR_URL":     "http://reg:9092",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"APP_NAME":        "beacon",
+		"PUBLIC_URL":      "https://beacon-x.example.com",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
 	})
 	rec := httptest.NewRecorder()
 	g.Authenticate(rec, httptest.NewRequest("GET", "/ui", nil), false)
@@ -567,14 +567,14 @@ func postRevoke(t *testing.T, g *Gate, token string, body string) *httptest.Resp
 
 func assertionGate(t *testing.T) *Gate {
 	return newGate(t, map[string]string{
-		"OIDC_REGISTRAR_URL":        "http://reg:9092",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://beacon.example.com",
 		"IDENTITY_ASSERTION_SECRET": "control-secret",
 		"APP_NAME":                  "beacon",
 	})
 }
 
 func TestRevokeRequiresSecret(t *testing.T) {
-	g := newGate(t, map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"})
+	g := newGate(t, map[string]string{"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"})
 	rec := postRevoke(t, g, "", `{"all":true}`)
 	if rec.Code != http.StatusNotImplemented {
 		t.Errorf("status = %d, want 501 without IDENTITY_ASSERTION_SECRET", rec.Code)

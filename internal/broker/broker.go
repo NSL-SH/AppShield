@@ -140,9 +140,8 @@ func New(cfg *config.Config, sessions *session.Store, now func() time.Time) (*Se
 // checkIssuerStable refuses to start if the issuer has moved.
 //
 // The issuer is baked into every token already signed and into the discovery
-// documents remote clients cache. It is derived from APP_NAME and the first
-// REDIRECT_HOST_SUFFIXES entry, which is exactly the kind of thing a config
-// edit changes by accident.
+// documents remote clients cache. It is the first PUBLIC_URL entry, which is
+// exactly the kind of thing a config edit changes by accident.
 //
 // The issuer may stay put while the canonical origin moves: a platform that
 // passes every address of the app in PUBLIC_URL puts its *primary* address
@@ -162,7 +161,7 @@ func (s *Server) checkIssuerStable() error {
 		}
 		if got != s.issuer {
 			return fmt.Errorf("the OAuth issuer changed from %q to %q; every token already issued "+
-				"names the old one. Restore APP_NAME/REDIRECT_HOST_SUFFIXES, or delete %s to accept "+
+				"names the old one. Put the old origin back in PUBLIC_URL, or delete %s to accept "+
 				"invalidating all existing tokens and client registrations", got, s.issuer, marker)
 		}
 		return nil

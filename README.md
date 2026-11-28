@@ -17,17 +17,16 @@ forward-auth headers.
 
 AppShield is a standalone tool. It needs no platform: one container in front of one app, with a
 password or with your own OpenID Connect provider, is the whole setup (both quick starts below).
-Platforms can also hand gates their SSO client automatically through a small registrar protocol.
-[Yundera](https://yundera.com) personal servers and [Maison](https://github.com/NSL-SH/Maison)
-stacks do this (see [Platform integration](#platform-integration-the-registrar)), but nothing in
-the gate depends on them.
+A platform that runs many gated apps registers one client per gate at its provider and hands each
+gate its credentials through the environment ([Platform integration](#platform-integration));
+nothing in the gate depends on a platform.
 
 ## Quick start: password
 
 ```yaml
 services:
   myapp:                                   # the gate takes the public name
-    image: ghcr.io/nsl-sh/appshield:4.2.0
+    image: ghcr.io/nsl-sh/appshield:5.0.0
     environment:
       BACKEND_HOST: myapp-backend
       BACKEND_PORT: "8080"
@@ -107,22 +106,21 @@ invisible to it.
 
 | Configured | Mode | An anonymous browser gets |
 |---|---|---|
-| `OIDC_ISSUER_URL` (+ client id/secret, `PUBLIC_URL`) | OIDC, your own client | Redirected to your provider |
-| `OIDC_REGISTRAR_URL` | OIDC, registrar-issued client | Redirected to the registrar's provider |
+| `OIDC_ISSUER_URL` (+ client id/secret, `PUBLIC_URL`) | OIDC | Redirected to your provider |
 | OIDC + `PASSWORD` | OIDC, with a break-glass password | SSO. The password is accepted only while SSO is unavailable. |
 | `PASSWORD` (`USER` defaults to `admin`) and/or `USERS_FILE` | Password | The login form at `/AppShield/login` |
 | nothing | Password, **generated** | The login form. The password is created in `/data/password` and printed in the gate's log at every boot. |
 | `AUTH_MODE=none` | None | Proxied straight through |
 
-OIDC wins over a password. Setting both OIDC sources at once refuses to boot, as does an
-incomplete OIDC configuration. **A gate never runs open by accident:** with nothing configured it
+OIDC wins over a password. An incomplete OIDC configuration refuses to boot, and so does
+`OIDC_REGISTRAR_URL`, whose registrar mode was removed in 5.0 ([upgrading](docs/upgrading.md)). **A gate never runs open by accident:** with nothing configured it
 generates a password, and running without authentication takes an explicit `AUTH_MODE=none`.
 Every setting is listed in [docs/configuration.md](docs/configuration.md).
 
 ### When SSO is down: the fallback password
 
-Give an OIDC gate a `PASSWORD` as well and it becomes a break-glass key. While the provider (or
-the registrar) answers, the password is refused and the form isn't even shown, so it is never a
+Give an OIDC gate a `PASSWORD` as well and it becomes a break-glass key. While the provider
+answers, the password is refused and the form isn't even shown, so it is never a
 second way in day to day. While sign-in is unavailable, the "Sign-in is starting up" page offers
 **Sign in with the app password**:
 
@@ -139,15 +137,17 @@ A compose file that is meant to run on more than one platform should not hardcod
 take it from the environment:
 
 ```yaml
-      OIDC_REGISTRAR_URL: "${OIDC_REGISTRAR_URL:-}"   # set by the platform when it offers SSO
+      OIDC_ISSUER_URL: "${OIDC_ISSUER_URL:-}"         # set by the platform when it offers SSO
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
+      PUBLIC_URL: "${APP_URLS:-}"
       PASSWORD: "${APP_PASSWORD:-}"                   # fallback, or the only login without SSO
 ```
 
-- **Where the platform sets the variable** (Maison writes it into the env it gives every app when
-  an auth stack with a registrar is present, as on a Yundera box), the app gets SSO, with the
-  password as its fallback.
-- **Where it doesn't** (plain CasaOS, a box with no auth stack), the same file yields a
-  password-protected app. With no password either, the gate generates one.
+- **Where the platform sets them** (Maison registers a client for the app and writes these into
+  its env when the box has SSO), the app gets SSO, with the password as its fallback.
+- **Where it doesn't** (a box with no SSO), the same file yields a password-protected app. With
+  no password either, the gate generates one.
 
 ## Running behind a proxy
 
@@ -208,8 +208,8 @@ token with no groups claim fails closed. Machine (`oauth`) access is exempt.
 | `ALLOWED_EXTENSIONS=css,js,png` | Any path ending in these |
 | `ALLOW_HASH_CONTENT_PATHS=true` | A first path segment of exactly 40 lowercase hex characters (Stremio-style content URLs, where the hash is the capability) |
 
-Bypassed requests still have every identity header stripped. Paths under `/AppShield/`,
-`/nhl-auth/` and `/health` are the gate's own and can never be bypassed or reach the backend.
+Bypassed requests still have every identity header stripped. Paths under `/AppShield/` and
+`/health` are the gate's own and can never be bypassed or reach the backend.
 
 ## Sessions, sign-out and revocation
 
@@ -261,22 +261,27 @@ such as claude.ai or n8n authorize **as the SSO user**, then call that path with
 The broker requires OIDC, because a token is issued on behalf of an SSO account. The OAuth
 issuer is the first `PUBLIC_URL`, so don't change it once clients exist.
 
-## Platform integration: the registrar
+## Platform integration
 
-A platform that runs many gated apps can spare each one a hand-registered client. With
-`OIDC_REGISTRAR_URL` set and nothing else, the gate asks that registrar for a client on its first
-login. The registrar replies with a client id, a secret, the issuer, and the app's
-authoritative list of public hosts. The protocol is small and documented in
-[docs/registrar.md](docs/registrar.md), and any platform can implement it.
+A platform that runs many gated apps should give each gate a client of its own, so that every
+app has its own redirect URIs, back-channel logout URI, secret and policy at the provider. The
+gate takes that client like any other: `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`,
+`OIDC_CLIENT_SECRET` and `PUBLIC_URL` (every address the app is served at). How the client gets
+registered is the platform's business. Dynamic Client Registration (RFC 7591) is the standard
+way, done by a trusted component that holds the registration credential, never by the gate.
+The client to register is:
 
-The reference implementation is
-[mesh-router-auth](https://github.com/NSL-SH/mesh-auth), which registers clients in Dex.
-It is used by the mesh template that Yundera and NSL.SH boxes run
-(`OIDC_REGISTRAR_URL=http://auth-registrar:9092`). It identifies a gate by its **container name**
-on the shared Docker network, so in that deployment the gate's container name must be the app's
-public subdomain (`myapp` for `myapp-alice.example.com`). That is a property of the reference
-deployment, not of the protocol. The gate uses `APP_NAME` and `REDIRECT_HOST_SUFFIXES` only as a
-guess until the registrar answers.
+| Field | Value |
+|---|---|
+| `redirect_uris` | each `PUBLIC_URL` origin + `/AppShield/sso/callback` |
+| `post_logout_redirect_uris` | each origin + `/AppShield/logged-out` |
+| `backchannel_logout_uri` | an address the provider can POST to + `/AppShield/sso/backchannel-logout` |
+| scopes | `openid profile email`, plus `groups` where the provider has it (then set `OIDC_SCOPES`) |
+
+Maison and the mesh template that Yundera and NSL.SH boxes run do this against
+[mesh-router-auth](https://github.com/NSL-SH/mesh-auth)'s DCR endpoint, which registers the
+clients in Dex. Up to 4.x the gate could ask a registrar for its client itself
+(`OIDC_REGISTRAR_URL`); 5.0 removed that mode.
 
 ## Limits
 
@@ -298,8 +303,7 @@ guess until the registrar answers.
 - [docs/architecture.md](docs/architecture.md): how a request flows through the code
 - [docs/recipes.md](docs/recipes.md): Caddy, Traefik and nginx in front; Keycloak, Authentik,
   Authelia, Dex and Google clients
-- [docs/registrar.md](docs/registrar.md): the registrar protocol
-- [docs/upgrading.md](docs/upgrading.md): upgrading from 3.x or 2.x
+- [docs/upgrading.md](docs/upgrading.md): upgrading from 4.x, 3.x or 2.x
 
 ## Building
 

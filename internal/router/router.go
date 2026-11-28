@@ -93,10 +93,6 @@ func (rt *Router) Match(path string) Kind {
 			return KindBroker
 		}
 		return KindGate
-	case strings.HasPrefix(path, routes.LegacyPrefix):
-		// Known legacy routes are rewritten before matching (ServeHTTP);
-		// anything else under the old prefix stays reserved and 404s.
-		return KindGate
 	}
 
 	// 2. Broker discovery documents, when enabled.
@@ -183,12 +179,6 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a trusted proxy are a client's say-so, so they are dropped here and the
 	// connection itself is believed instead.
 	rt.Cfg.TrustedProxies.Sanitize(r)
-
-	// The pre-4.0 /nhl-auth/ routes are answered in place, not redirected: an
-	// OIDC callback or a POST must not lose its method or body to a 3xx.
-	if p, ok := routes.Legacy(r.URL.Path); ok {
-		r.URL.Path, r.URL.RawPath = p, ""
-	}
 
 	if rt.Cfg.MaxBodyBytes > 0 && r.Body != nil {
 		r.Body = http.MaxBytesReader(w, r.Body, rt.Cfg.MaxBodyBytes)

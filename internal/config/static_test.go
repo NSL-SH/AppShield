@@ -21,8 +21,8 @@ func static(extra map[string]string) map[string]string {
 
 func TestStaticOIDC(t *testing.T) {
 	c, _ := load(t, static(nil))
-	if c.Mode != AuthOIDC || c.OIDCSource != OIDCStatic {
-		t.Fatalf("Mode=%q Source=%q", c.Mode, c.OIDCSource)
+	if c.Mode != AuthOIDC {
+		t.Fatalf("Mode=%q", c.Mode)
 	}
 	if c.IssuerURL != "https://id.example.com/realms/main" {
 		t.Errorf("IssuerURL = %q, want the trailing slash trimmed", c.IssuerURL)
@@ -64,29 +64,6 @@ func TestStaticOIDCRefusesIncompleteConfig(t *testing.T) {
 	}
 }
 
-func TestRegistrarAndIssuerAreExclusive(t *testing.T) {
-	_, _, err := Load(env(static(map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"})), "myapp")
-	if err == nil || !strings.Contains(err.Error(), "both set") {
-		t.Errorf("err = %v, want a refusal", err)
-	}
-}
-
-func TestRegistrarModeIgnoresClientCredentials(t *testing.T) {
-	c, warns := load(t, base(map[string]string{
-		"OIDC_REGISTRAR_URL": "http://reg:9092",
-		"OIDC_CLIENT_ID":     "x",
-	}))
-	if c.OIDCSource != OIDCRegistrar {
-		t.Errorf("Source = %q", c.OIDCSource)
-	}
-	if !hasWarn(warns, "registrar issues the client") {
-		t.Errorf("warns = %v", warns)
-	}
-	if strings.Join(c.Scopes, " ") != "openid profile email groups" {
-		t.Errorf("registrar-mode Scopes = %v", c.Scopes)
-	}
-}
-
 func TestClientSecretFile(t *testing.T) {
 	old := readFile
 	t.Cleanup(func() { readFile = old })
@@ -116,13 +93,12 @@ func TestClientSecretFile(t *testing.T) {
 
 func TestPublicURL(t *testing.T) {
 	c, _ := load(t, base(map[string]string{
-		"PUBLIC_URL":             "HTTPS://App.Example.com/, http://localhost:8080, https://app.example.com",
-		"APP_NAME":               "ignored",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
+		"PUBLIC_URL": "HTTPS://App.Example.com/, http://localhost:8080, https://app.example.com",
+		"APP_NAME":   "ignored",
 	}))
 	want := []string{"https://app.example.com", "http://localhost:8080"}
 	if strings.Join(c.AllowedOrigins, ",") != strings.Join(want, ",") {
-		t.Errorf("AllowedOrigins = %v, want %v (normalised, deduplicated, PUBLIC_URL wins)", c.AllowedOrigins, want)
+		t.Errorf("AllowedOrigins = %v, want %v (normalised, deduplicated)", c.AllowedOrigins, want)
 	}
 	if c.CanonicalOrigin != "https://app.example.com" {
 		t.Errorf("CanonicalOrigin = %q", c.CanonicalOrigin)
@@ -152,5 +128,39 @@ func TestRequiredGroupsWithoutGroupsScopeWarns(t *testing.T) {
 	_, warns = load(t, static(map[string]string{"OIDC_REQUIRED_GROUPS": "admins", "OIDC_GROUPS_CLAIM": "roles"}))
 	if hasWarn(warns, "does not request") {
 		t.Error("a custom groups claim must not trigger the scope warning")
+	}
+}
+
+// A gate still configured for registrar mode refuses to boot and says what to
+// set instead. An empty value (a 4.x listing on a box without SSO) is ignored.
+func TestRegistrarURLRefusesTheBoot(t *testing.T) {
+	_, _, err := Load(env(base(map[string]string{"OIDC_REGISTRAR_URL": "http://auth-registrar:9092"})), "myapp")
+	if err == nil {
+		t.Fatal("OIDC_REGISTRAR_URL must refuse the boot")
+	}
+	for _, want := range []string{"removed in AppShield 5.0", "OIDC_ISSUER_URL", "OIDC_CLIENT_ID",
+		"OIDC_CLIENT_SECRET", "PUBLIC_URL", "/AppShield/sso/callback", "docs/upgrading.md"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal does not mention %q: %v", want, err)
+		}
+	}
+	// Also alongside a complete static configuration: the operator has not
+	// finished migrating, and should be told so.
+	if _, _, err := Load(env(static(map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"})), "myapp"); err == nil {
+		t.Error("OIDC_REGISTRAR_URL beside a static client must refuse the boot too")
+	}
+	c, _ := load(t, base(map[string]string{"OIDC_REGISTRAR_URL": "  "}))
+	if c.Mode != AuthCredentials || c.PasswordFile == "" {
+		t.Errorf("an empty OIDC_REGISTRAR_URL: Mode=%q, want the generated password", c.Mode)
+	}
+}
+
+func TestRedirectHostSuffixesOnlyWarns(t *testing.T) {
+	c, warns := load(t, base(map[string]string{"APP_NAME": "beacon", "REDIRECT_HOST_SUFFIXES": "example.com"}))
+	if len(c.AllowedOrigins) != 0 {
+		t.Errorf("AllowedOrigins = %v, want none: hosts come from PUBLIC_URL only", c.AllowedOrigins)
+	}
+	if !hasWarn(warns, "REDIRECT_HOST_SUFFIXES is set but ignored") {
+		t.Errorf("warns = %v", warns)
 	}
 }

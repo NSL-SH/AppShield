@@ -13,7 +13,7 @@ func TestAuthModeValidation(t *testing.T) {
 		t.Error("an unknown AUTH_MODE must be refused")
 	}
 	for name, extra := range map[string]map[string]string{
-		"with oidc":     {"OIDC_REGISTRAR_URL": "http://reg:9092"},
+		"with oidc":     {"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"},
 		"with password": {"PASSWORD": "pw"},
 	} {
 		extra["AUTH_MODE"] = "none"
@@ -28,10 +28,13 @@ func TestAuthModeValidation(t *testing.T) {
 	}
 }
 
-// A store compose interpolates OIDC_REGISTRAR_URL from the platform. Where the
-// platform has no SSO it comes out empty, and the gate must close, not open.
-func TestEmptyRegistrarURLFailsClosed(t *testing.T) {
-	c, _ := load(t, base(map[string]string{"OIDC_REGISTRAR_URL": "", "SESSIONS_FILE": "/srv/x/sessions.json"}))
+// A store compose interpolates OIDC_* from the platform. Where the platform
+// has no SSO they come out empty, and the gate must close, not open.
+func TestEmptyOIDCFailsClosed(t *testing.T) {
+	c, _ := load(t, base(map[string]string{
+		"OIDC_ISSUER_URL": "", "OIDC_CLIENT_ID": "", "OIDC_CLIENT_SECRET": "", "OIDC_REGISTRAR_URL": "",
+		"SESSIONS_FILE": "/srv/x/sessions.json",
+	}))
 	if c.Mode != AuthCredentials || c.PasswordFile != "/srv/x/password" {
 		t.Errorf("Mode=%q PasswordFile=%q, want a generated password next to the sessions", c.Mode, c.PasswordFile)
 	}
@@ -88,7 +91,7 @@ func TestPasswordFileAndUserDefault(t *testing.T) {
 		t.Errorf("PASSWORD = %q, want it untouched", c.Password)
 	}
 	c, _ = load(t, base(map[string]string{
-		"OIDC_REGISTRAR_URL": "http://reg:9092", "PASSWORD": "pw", "FALLBACK_SESSION_HOURS": "2",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com", "PASSWORD": "pw", "FALLBACK_SESSION_HOURS": "2",
 	}))
 	if c.FallbackSessionDuration != 2*time.Hour {
 		t.Errorf("FallbackSessionDuration = %s", c.FallbackSessionDuration)
@@ -100,7 +103,7 @@ func TestUsersFileIsPasswordModeAndFallback(t *testing.T) {
 	if c.Mode != AuthCredentials || c.PasswordFile != "" {
 		t.Errorf("Mode=%q PasswordFile=%q: USERS_FILE alone is password mode, nothing generated", c.Mode, c.PasswordFile)
 	}
-	c, _ = load(t, base(map[string]string{"USERS_FILE": "/run/secrets/users", "OIDC_REGISTRAR_URL": "http://reg:9092"}))
+	c, _ = load(t, base(map[string]string{"USERS_FILE": "/run/secrets/users", "OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"}))
 	if c.Mode != AuthOIDC || !c.PasswordFallback {
 		t.Errorf("Mode=%q fallback=%v: with OIDC the file is the break-glass fallback", c.Mode, c.PasswordFallback)
 	}

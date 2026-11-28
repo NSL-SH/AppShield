@@ -1,18 +1,10 @@
 // Package oidcrp is the OIDC relying party: the gate's SSO login.
 //
-// The client credentials come from one of two sources (config.OIDCSource):
-//
-//   - static: the operator registered a client at their identity provider and
-//     passed OIDC_ISSUER_URL / OIDC_CLIENT_ID / OIDC_CLIENT_SECRET. Works with
-//     any OpenID Connect provider.
-//   - registrar: on the first login the gate registers itself with a registrar
-//     (Yundera's auth-registrar), which answers with a client_id, secret and
-//     issuer. Lazy because the redirect URI is derived from the public Host,
-//     which only a real request carries. The protocol is docs/registrar.md.
-//
-// Both end in the same registration record; everything after that — login,
-// callback, logout, back-channel logout — does not know which source it came
-// from.
+// The operator registered a client at their identity provider and passed
+// OIDC_ISSUER_URL / OIDC_CLIENT_ID / OIDC_CLIENT_SECRET; it works with any
+// OpenID Connect provider. (Until 5.0 the gate could also register itself with
+// a registrar, OIDC_REGISTRAR_URL; that mode is gone.) Discovery is lazy, on
+// the first login, so a gate boots while its provider is still starting.
 package oidcrp
 
 import (
@@ -52,9 +44,9 @@ const (
 
 	backchannelEvent = "http://schemas.openid.net/event/backchannel-logout"
 
-	// failureBackoff is how long a failed registration is answered from memory.
-	// Every page load during an outage would otherwise send a /register and a
-	// discovery request of its own.
+	// failureBackoff is how long a failed discovery is answered from memory.
+	// Every page load during an outage would otherwise send a discovery
+	// request of its own.
 	failureBackoff = 5 * time.Second
 
 	// probeTTL is how long a successful liveness probe of the OP vouches for it,
@@ -70,10 +62,9 @@ const (
 )
 
 // unavailablePage is shown instead of a bare 502 whenever sign-in cannot
-// proceed because the registrar or the OP is not answering. On a deployment
-// that runs no OP until it has a login method — a freshly installed box nobody
-// has claimed yet — that is the expected state, not a fault, so the page says
-// where to finish setup when the registrar names a place.
+// proceed because the OP is not answering. On a deployment that runs no OP
+// until it has a login method — a freshly installed box nobody has claimed
+// yet — that is the expected state, not a fault.
 var unavailablePage = template.Must(template.New("unavailable").Parse(web.UnavailableHTML))
 
 // flow is one in-flight authorization request, keyed by state.
@@ -83,7 +74,8 @@ type flow struct {
 	created     time.Time
 }
 
-// registration is what the registrar gave us, plus everything derived from it.
+// registration is the configured client plus everything discovery derived
+// from it.
 type registration struct {
 	clientID     string
 	clientSecret string
@@ -106,8 +98,8 @@ type registration struct {
 // The issuer is a public hostname and has to stay one: the string is the
 // discovery URL, the `iss` of every token and where the browser is sent. But
 // resolved from inside a deployment it leads out through the gateway/CDN and
-// back in — for a call between two containers on one bridge. When the registrar
-// names an internal address for the same issuer, requests for a URL under the
+// back in — for a call between two containers on one bridge. When
+// OIDC_INTERNAL_ISSUER_URL names an internal address for the same issuer, requests for a URL under the
 // public issuer go to the same path under the internal one instead.
 //
 // Only the dial moves. Every URL string is untouched, so go-oidc's issuer check
@@ -178,24 +170,22 @@ type Client struct {
 	http     *http.Client
 	now      func() time.Time
 
-	// regMu serialises registration, which also collapses concurrent
-	// first-logins into a single /register call.
+	// regMu serialises discovery, which also collapses concurrent
+	// first-logins into a single discovery request.
 	regMu sync.Mutex
 	reg   *registration
 	// lastFailure is when ensure last failed; within failureBackoff of it the
-	// failure is returned again without contacting the registrar.
+	// failure is returned again without contacting the OP.
 	lastFailure time.Time
 	lastErr     error
-	// setupURL is where the registrar last said to finish setting the
-	// deployment up ("login_unavailable"). Empty when it named none.
-	setupURL string
 
 	// probeMu guards the last successful liveness probe of the OP.
 	probeMu  sync.Mutex
 	probed   *registration
 	probedAt time.Time
 
-	originsMu      sync.RWMutex
+	// allowedOrigins is PUBLIC_URL, fallbackOrigin its first entry. Both are
+	// fixed at boot.
 	allowedOrigins map[string]bool
 	fallbackOrigin string
 
@@ -230,129 +220,31 @@ func (c *Client) RegisterRoutes(mux *http.ServeMux) {
 
 // --- registration --------------------------------------------------------
 
-type registerRequest struct {
-	CallbackPath          string   `json:"callback_path"`
-	RedirectURIs          []string `json:"redirect_uris"`
-	PostLogoutPath        string   `json:"post_logout_path"`
-	BackchannelLogoutPath string   `json:"backchannel_logout_path"`
-}
-
-type registerResponse struct {
-	ClientID     string `json:"client_id"`
-	ClientSecret string `json:"client_secret"`
-	IssuerURL    string `json:"issuer_url"`
-	// The same issuer as reached from inside the deployment. Optional: a
-	// registrar that does not send it leaves the gate on the public path.
-	InternalIssuerURL string   `json:"internal_issuer_url"`
-	RedirectURIs      []string `json:"redirect_uris"`
-}
-
-// registerUnavailable is the registrar's answer when it cannot reach the OP —
-// on a box that runs none until it has a login method, the normal state of a
-// fresh install. setup_url, when present, is where to finish setting it up.
-type registerUnavailable struct {
-	Error    string `json:"error"`
-	SetupURL string `json:"setup_url"`
-}
-
-// ensure returns the registration, performing it on first use. A failure is
-// remembered only for failureBackoff: after that the next request retries
+// ensure returns the registration, discovering the OP on first use. A failure
+// is remembered only for failureBackoff: after that the next request retries
 // rather than inheriting a dead result forever.
-func (c *Client) ensure(ctx context.Context, publicOrigin string) (*registration, error) {
+func (c *Client) ensure(ctx context.Context) (*registration, error) {
 	c.regMu.Lock()
 	defer c.regMu.Unlock()
 	if c.reg != nil {
 		return c.reg, nil
 	}
 	if !c.lastFailure.IsZero() && c.now().Sub(c.lastFailure) < failureBackoff {
-		return nil, fmt.Errorf("backing off after a failed registration: %w", c.lastErr)
+		return nil, fmt.Errorf("backing off after a failed discovery: %w", c.lastErr)
 	}
-	var reg *registration
-	var err error
-	if c.cfg.OIDCSource == config.OIDCStatic {
-		reg, err = c.discover(ctx, c.cfg.ClientID, c.cfg.ClientSecret, c.cfg.IssuerURL, c.cfg.InternalIssuerURL)
-		if err == nil {
-			log.Printf("[oidc] using client %s at %s", reg.clientID, reg.issuer)
-		}
-	} else {
-		reg, err = c.register(ctx, publicOrigin)
-	}
+	reg, err := c.discover(ctx, c.cfg.ClientID, c.cfg.ClientSecret, c.cfg.IssuerURL, c.cfg.InternalIssuerURL)
 	if err != nil {
 		c.lastFailure, c.lastErr = c.now(), err
 		return nil, err
 	}
+	log.Printf("[oidc] using client %s at %s", reg.clientID, reg.issuer)
 	c.lastFailure, c.lastErr = time.Time{}, nil
-	// The OP answered, so whatever setup the registrar asked for is done.
-	c.setupURL = ""
 	c.reg = reg
-	return reg, nil
-}
-
-// register performs one registration. Callers hold regMu.
-func (c *Client) register(ctx context.Context, publicOrigin string) (*registration, error) {
-
-	guessed := c.guessRedirectURIs(publicOrigin)
-	body, _ := json.Marshal(registerRequest{
-		CallbackPath:          CallbackPath,
-		RedirectURIs:          guessed,
-		PostLogoutPath:        PostLogoutPath,
-		BackchannelLogoutPath: BackchannelPath,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.RegistrarURL+"/register", strings.NewReader(string(body)))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("registrar unreachable: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		var ru registerUnavailable
-		if resp.StatusCode == http.StatusServiceUnavailable && json.Unmarshal(raw, &ru) == nil && ru.Error == "login_unavailable" {
-			c.setupURL = validSetupURL(ru.SetupURL)
-		}
-		return nil, fmt.Errorf("registrar returned %d: %s", resp.StatusCode, strings.TrimSpace(string(raw[:min(len(raw), 512)])))
-	}
-
-	var rr registerResponse
-	if err := json.NewDecoder(resp.Body).Decode(&rr); err != nil {
-		return nil, fmt.Errorf("registrar response: %w", err)
-	}
-	if rr.ClientID == "" || rr.IssuerURL == "" {
-		return nil, errors.New("registrar returned no client_id or issuer_url")
-	}
-
-	// The registrar's list is authoritative once we have it. A registrar
-	// predating the callback_path contract returns none, in which case our
-	// guess is exactly what it registered. Either way this never moves
-	// CANONICAL_ORIGIN — the OAuth issuer baked into already-signed tokens —
-	// and only fills the fallback if we had no host config at all.
-	callbacks := rr.RedirectURIs
-	if len(callbacks) == 0 {
-		log.Print("[oidc] registrar returned no redirect_uris (pre-1.2.0); keeping the locally computed host set")
-		callbacks = guessed
-	}
-	c.adoptRedirectURIs(callbacks)
-
-	reg, err := c.discover(ctx, rr.ClientID, rr.ClientSecret, rr.IssuerURL, rr.InternalIssuerURL)
-	if err != nil {
-		return nil, err
-	}
-	via := "the public issuer"
-	if rr.InternalIssuerURL != "" {
-		via = rr.InternalIssuerURL
-	}
-	log.Printf("[oidc] registered with %s as client %s (issuer %s, back-channel via %s)", c.cfg.RegistrarURL, rr.ClientID, rr.IssuerURL, via)
 	return reg, nil
 }
 
 // discover turns client credentials into a usable registration: it fetches the
 // issuer's discovery document over the back-channel and builds the verifier.
-// Shared by both credential sources.
 func (c *Client) discover(ctx context.Context, clientID, clientSecret, issuer, internalIssuer string) (*registration, error) {
 	// No fallback to the public path when the internal one fails: a silent
 	// detour is exactly what hid the round trip this exists to remove. The
@@ -383,16 +275,6 @@ func (c *Client) discover(ctx context.Context, clientID, clientSecret, issuer, i
 		endSession:   meta.EndSession,
 		http:         backHTTP,
 	}, nil
-}
-
-// validSetupURL keeps a registrar-supplied setup link only when it is an
-// absolute http(s) URL; anything else is dropped rather than put in a page.
-func validSetupURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return ""
-	}
-	return u.String()
 }
 
 // opAlive reports whether the OP answers its discovery document over the
@@ -435,7 +317,7 @@ func (c *Client) opAlive(ctx context.Context, reg *registration) bool {
 // reach the OP. It registers if needed and probes the OP, both of which are
 // cached for a few seconds, so calling it per login attempt is cheap.
 func (c *Client) Available(r *http.Request) bool {
-	reg, err := c.ensure(r.Context(), authn.PublicOrigin(r))
+	reg, err := c.ensure(r.Context())
 	if err != nil {
 		return false
 	}
@@ -447,9 +329,7 @@ func (c *Client) Available(r *http.Request) bool {
 }
 
 // forget drops a registration whose OP stopped answering, so the next login
-// registers and discovers afresh — the OP may come back with new state, and
-// the registrar may now have a setup link to give. The registrar is idempotent,
-// so this costs one extra /register.
+// discovers afresh — the OP may come back with new keys or endpoints.
 func (c *Client) forget(reg *registration) {
 	c.regMu.Lock()
 	defer c.regMu.Unlock()
@@ -466,10 +346,6 @@ func (c *Client) unavailable(w http.ResponseWriter, r *http.Request, retry strin
 	if retry == "" {
 		retry = r.URL.RequestURI()
 	}
-	c.regMu.Lock()
-	setup := c.setupURL
-	c.regMu.Unlock()
-
 	// With a fallback password the page offers it, back to where the login
 	// was headed: the original target for a login, the retry for a callback.
 	password := ""
@@ -486,55 +362,8 @@ func (c *Client) unavailable(w http.ResponseWriter, r *http.Request, retry strin
 	h.Set("Cache-Control", "no-store")
 	h.Set("Retry-After", fmt.Sprint(retryAfterSeconds))
 	w.WriteHeader(http.StatusServiceUnavailable)
-	if err := unavailablePage.Execute(w, struct{ SetupURL, RetryURL, PasswordURL string }{setup, retry, password}); err != nil {
+	if err := unavailablePage.Execute(w, struct{ RetryURL, PasswordURL string }{retry, password}); err != nil {
 		log.Printf("[oidc] rendering the unavailable page: %v", err)
-	}
-}
-
-// guessRedirectURIs is our own guess at the host set, sent alongside
-// callback_path so a registrar predating that contract — which requires a
-// non-empty redirect_uris and ignores everything else — still answers.
-//
-// When no host set is configured at all, fall back to the origin this request
-// arrived on. Sending an empty list instead would make an older registrar
-// reject the registration outright, and the failure would look like "SSO is
-// broken" rather than "this app has no REDIRECT_HOST_SUFFIXES".
-func (c *Client) guessRedirectURIs(publicOrigin string) []string {
-	c.originsMu.RLock()
-	defer c.originsMu.RUnlock()
-	if len(c.allowedOrigins) == 0 {
-		if publicOrigin == "" {
-			return nil
-		}
-		return []string{publicOrigin + CallbackPath}
-	}
-	out := make([]string, 0, len(c.allowedOrigins))
-	for o := range c.allowedOrigins {
-		out = append(out, o+CallbackPath)
-	}
-	return out
-}
-
-func (c *Client) adoptRedirectURIs(uris []string) {
-	origins := map[string]bool{}
-	for _, raw := range uris {
-		u, err := url.Parse(raw)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			continue
-		}
-		origins[u.Scheme+"://"+u.Host] = true
-	}
-	if len(origins) == 0 {
-		return
-	}
-	c.originsMu.Lock()
-	defer c.originsMu.Unlock()
-	c.allowedOrigins = origins
-	if c.fallbackOrigin == "" {
-		for o := range origins {
-			c.fallbackOrigin = o
-			break
-		}
 	}
 }
 
@@ -542,8 +371,6 @@ func (c *Client) adoptRedirectURIs(uris []string) {
 // own if we recognise it, otherwise the fallback.
 func (c *Client) chosenOrigin(r *http.Request) string {
 	origin := authn.PublicOrigin(r)
-	c.originsMu.RLock()
-	defer c.originsMu.RUnlock()
 	if c.allowedOrigins[origin] {
 		return origin
 	}
@@ -566,9 +393,9 @@ func (c *Client) oauth2Config(reg *registration, r *http.Request) *oauth2.Config
 // --- login ---------------------------------------------------------------
 
 func (c *Client) handleLogin(w http.ResponseWriter, r *http.Request) {
-	reg, err := c.ensure(r.Context(), authn.PublicOrigin(r))
+	reg, err := c.ensure(r.Context())
 	if err != nil {
-		log.Printf("[oidc] registration failed: %v", err)
+		log.Printf("[oidc] discovery failed: %v", err)
 		c.unavailable(w, r, "")
 		return
 	}
@@ -600,9 +427,9 @@ func (c *Client) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (c *Client) handleCallback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	reg, err := c.ensure(r.Context(), authn.PublicOrigin(r))
+	reg, err := c.ensure(r.Context())
 	if err != nil {
-		log.Printf("[oidc] registration failed: %v", err)
+		log.Printf("[oidc] discovery failed: %v", err)
 		// The flow is left in place: refreshing back to the app restarts the
 		// login, while refreshing this callback would only find it used.
 		c.unavailable(w, r, c.flowTarget(q.Get("state")))
@@ -816,8 +643,8 @@ func (c *Client) PendingFlows() int {
 
 // --- logout --------------------------------------------------------------
 
-// EndSessionURL implements authn.Logouter. It never triggers registration:
-// logging out must not be the thing that first contacts the registrar.
+// EndSessionURL implements authn.Logouter. It never triggers discovery:
+// logging out must not be the thing that first contacts the OP.
 func (c *Client) EndSessionURL(r *http.Request, sess *session.Session) string {
 	c.regMu.Lock()
 	reg := c.reg

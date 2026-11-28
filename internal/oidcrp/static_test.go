@@ -12,7 +12,7 @@ import (
 )
 
 // newStaticClient builds a client in bring-your-own-credentials mode against
-// op. No registrar exists: any attempt to contact one would fail the test.
+// op, on a public host that is not the container name.
 func newStaticClient(t *testing.T, op *fakeOP, extra map[string]string) (*Client, *session.Store, http.Handler) {
 	t.Helper()
 	kv := map[string]string{
@@ -47,7 +47,7 @@ func staticRequest(method, target string) *http.Request {
 	return r
 }
 
-func TestStaticClientLogsInWithoutARegistrar(t *testing.T) {
+func TestStaticClientLogsIn(t *testing.T) {
 	op := newFakeOP(t)
 	op.idClaims = map[string]any{"preferred_username": "alice", "sid": "sid-1"}
 	_, store, mux := newStaticClient(t, op, nil)
@@ -143,19 +143,6 @@ func TestStaticClientRecoversWhenTheOPComesBack(t *testing.T) {
 	}
 }
 
-func TestRegistrarModeStillRequestsGroups(t *testing.T) {
-	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	_, _, mux := newClient(t, reg, nil)
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
-	u, _ := url.Parse(rec.Header().Get("Location"))
-	if got := u.Query().Get("scope"); got != "openid profile email groups" {
-		t.Errorf("scope = %q", got)
-	}
-}
-
 func TestConfiguredScopesAreSent(t *testing.T) {
 	op := newFakeOP(t)
 	_, _, mux := newStaticClient(t, op, map[string]string{"OIDC_SCOPES": "profile,email offline_access"})
@@ -227,5 +214,23 @@ func TestDottedClaimNameMatchedWhole(t *testing.T) {
 		map[string]string{"OIDC_GROUPS_CLAIM": "https://example.com/groups"})
 	if len(sess.Claims.Groups) != 1 || sess.Claims.Groups[0] != "ops" {
 		t.Errorf("groups = %v", sess.Claims.Groups)
+	}
+}
+
+// "groups" is not a default scope (a provider may reject it); a mesh gate asks
+// for it in OIDC_SCOPES.
+func TestGroupsScopeIsOptIn(t *testing.T) {
+	op := newFakeOP(t)
+	for scopes, want := range map[string]string{
+		"":                            "openid profile email",
+		"openid,profile,email,groups": "openid profile email groups",
+	} {
+		_, _, mux := newStaticClient(t, op, map[string]string{"OIDC_SCOPES": scopes})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, staticRequest("GET", "/AppShield/sso/login"))
+		u, _ := url.Parse(rec.Header().Get("Location"))
+		if got := u.Query().Get("scope"); got != want {
+			t.Errorf("OIDC_SCOPES=%q: scope = %q, want %q", scopes, got, want)
+		}
 	}
 }

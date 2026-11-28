@@ -18,8 +18,7 @@ stopping it.
 | Variable | Default | Notes |
 |---|---|---|
 | `PUBLIC_URL` | — | Comma-separated origins the app is served at, such as `https://app.example.com`. The first is canonical: it is the fallback redirect target and the OAuth issuer. No paths allowed. **Required with `OIDC_ISSUER_URL`.** |
-| `APP_NAME` | container hostname | Registrar mode builds `<APP_NAME>-<suffix>` hosts from this when `PUBLIC_URL` is unset. It is also the `aud` of identity assertions. |
-| `REDIRECT_HOST_SUFFIXES` | — | Registrar mode only: the guess sent before the registrar answers |
+| `APP_NAME` | container hostname | The `aud` of identity assertions, and the seed of the session cookie name |
 | `TRUSTED_PROXIES` | `private` | Peers whose `X-Forwarded-*` headers are believed. Accepts CIDRs, IPs, `private` (loopback, RFC 1918, ULA, link-local), `none` or `*`, comma-separated. See README "Running behind a proxy". |
 
 ## Password
@@ -32,7 +31,7 @@ stopping it.
 | `FALLBACK_SESSION_HOURS` | `12` | Lifetime of a session opened with the fallback password |
 | `AUTH_MODE` | — | `none` runs without authentication. Unset, a gate with neither OIDC, `PASSWORD` nor `USERS_FILE` **generates** a password into `password` next to `SESSIONS_FILE` (`/data/password`), keeps it across restarts, and logs it at every boot. `AUTH_MODE=none` combined with any authentication refuses to boot. |
 
-## OIDC: your own client
+## OIDC
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -41,17 +40,7 @@ stopping it.
 | `OIDC_CLIENT_SECRET` / `OIDC_CLIENT_SECRET_FILE` | — | One of them is required. The `_FILE` form reads a Docker secret. Setting both is refused. |
 | `OIDC_INTERNAL_ISSUER_URL` | — | Optional. The same issuer reached on a private address, such as `http://keycloak:8080/realms/main`. The gate sends its own discovery, token and JWKS requests there; the browser and the token `iss` keep the public issuer. |
 
-## OIDC: registrar-issued client
-
-| Variable | Default | Notes |
-|---|---|---|
-| `OIDC_REGISTRAR_URL` | — | Enables OIDC through a registrar ([registrar.md](registrar.md)). Cannot be combined with `OIDC_ISSUER_URL`. |
-
-## OIDC: both sources
-
-| Variable | Default | Notes |
-|---|---|---|
-| `OIDC_SCOPES` | `openid profile email`; registrar mode adds `groups` | Space- or comma-separated. `openid` is always added. |
+| `OIDC_SCOPES` | `openid profile email` | Space- or comma-separated. `openid` is always added. Add `groups` where the provider has it (Dex, Authelia). |
 | `OIDC_USERNAME_CLAIM` | — | Claim used as the username before the default chain (`preferred_username`, `email`, `sub`) |
 | `OIDC_GROUPS_CLAIM` | `groups` | Dotted path into the ID token, such as `realm_access.roles`. The value may be an array or a single string. A claim whose name contains dots is matched whole first. |
 | `OIDC_REQUIRED_GROUPS` | — | Comma-separated. A user must be in at least one. Warns if the scopes don't request `groups` while the claim is the default. |
@@ -84,7 +73,7 @@ stopping it.
 
 | Variable | Default | Notes |
 |---|---|---|
-| `ALLOWED_PATHS` | — | Comma-separated path prefixes, matched on whole segments. Entries under `health`, `AppShield` or `nhl-auth` are refused at boot. |
+| `ALLOWED_PATHS` | — | Comma-separated path prefixes, matched on whole segments. Entries under `health` or `AppShield` are refused at boot. |
 | `ALLOWED_EXTENSIONS` | — | Comma-separated file extensions |
 | `ALLOW_HASH_CONTENT_PATHS` | `false` | Bypass a first path segment of exactly 40 lowercase hex characters |
 
@@ -102,8 +91,10 @@ stopping it.
 
 ## Removed settings
 
-Each of these still logs a warning when set. The first two also refuse the boot when they were
-the only authentication configured, so an old compose file can never silently expose its backend.
+Each of these still logs a warning when set. `AUTH_HASH` and `CREDENTIAL_VALIDATE_URL` also
+refuse the boot when they were the only authentication configured, so an old compose file can
+never silently expose its backend. `OIDC_REGISTRAR_URL` refuses the boot whenever it is non-empty,
+and says what to set instead.
 
 | Variable | Removed in | Replacement |
 |---|---|---|
@@ -113,6 +104,8 @@ the only authentication configured, so an old compose file can never silently ex
 | `CREDENTIAL_CACHE_TTL_SECONDS` | 2.0.8 | — |
 | `MCP_OAUTH_RESOURCE` | 4.0 | `OAUTH_RESOURCE`, same value |
 | `OAUTH_LEGACY_SWEEP` | 4.0 | Delete the 2.x directories by hand ([upgrading.md](upgrading.md)) |
+| `OIDC_REGISTRAR_URL` | 5.0 | A registered client: `OIDC_ISSUER_URL`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `PUBLIC_URL` ([upgrading.md](upgrading.md)) |
+| `REDIRECT_HOST_SUFFIXES` | 5.0 | `PUBLIC_URL` |
 
 ## Gate paths
 
@@ -125,6 +118,5 @@ the only authentication configured, so an old compose file can never silently ex
 | `/AppShield/sso/login`, `/AppShield/sso/callback`, `/AppShield/sso/backchannel-logout` | OIDC relying party |
 | `/AppShield/oidc/*`, `/AppShield/interaction/*`, `/AppShield/oauth` | OAuth broker, when enabled |
 | `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource` | Broker discovery, when enabled. Otherwise proxied to the backend. |
-| `/nhl-auth/*` | Pre-4.0 names of the gate routes, served as permanent aliases |
 
 The whole `/AppShield/` prefix is reserved even when the broker is off.

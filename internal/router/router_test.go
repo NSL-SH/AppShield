@@ -62,10 +62,10 @@ func TestGateRoutesOutrankBypassRules(t *testing.T) {
 		"/health":              KindHealth,
 		"/AppShield/login":     KindGate,
 		"/AppShield/sso/login": KindGate,
-		"/AppShield/anything":  KindGate, // the whole namespace is reserved
-		"/AppShield/oidc/auth": KindGate, // broker off: still reserved, not proxied
-		"/nhl-auth/check":      KindGate,
-		"/nhl-auth/oidc/login": KindGate,
+		"/AppShield/anything":  KindGate,  // the whole namespace is reserved
+		"/AppShield/oidc/auth": KindGate,  // broker off: still reserved, not proxied
+		"/nhl-auth/check":      KindGated, // the pre-4.0 aliases went in 5.0
+		"/nhl-auth/oidc/login": KindGated,
 		"/login":               KindGated, // no longer a gate path since 4.0
 		"/api":                 KindBypass,
 		"/api/thing":           KindBypass,
@@ -167,11 +167,11 @@ func TestHashContentPaths(t *testing.T) {
 // bypass rule.
 func TestOAuthProtectedPathOutranksBypass(t *testing.T) {
 	c := cfg(t, map[string]string{
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"OIDC_REGISTRAR_URL":     "http://auth-registrar:9092",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
-		"ALLOWED_PATHS":          "mcp",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+		"APP_NAME":      "beacon",
+		"PUBLIC_URL":    "https://beacon-x.example.com",
+		"ALLOWED_PATHS": "mcp",
 	})
 	var seen string
 	rt := newRouter(t, c, Deps{Broker: named("broker", &seen)})
@@ -189,10 +189,10 @@ func TestOAuthProtectedPathOutranksBypass(t *testing.T) {
 
 func TestBrokerRoutes(t *testing.T) {
 	c := cfg(t, map[string]string{
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"OIDC_REGISTRAR_URL":     "http://auth-registrar:9092",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+		"APP_NAME":   "beacon",
+		"PUBLIC_URL": "https://beacon-x.example.com",
 	})
 	var seen string
 	rt := newRouter(t, c, Deps{Broker: named("broker", &seen)})
@@ -321,10 +321,10 @@ func TestDeniedRequestNeverReachesProxy(t *testing.T) {
 
 func TestRoutesDispatchToTheirHandlers(t *testing.T) {
 	c := cfg(t, map[string]string{
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"OIDC_REGISTRAR_URL":     "http://auth-registrar:9092",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+		"APP_NAME":   "beacon",
+		"PUBLIC_URL": "https://beacon-x.example.com",
 	})
 	var seen string
 	rt := newRouter(t, c, Deps{
@@ -337,7 +337,7 @@ func TestRoutesDispatchToTheirHandlers(t *testing.T) {
 	for path, want := range map[string]string{
 		"/login":                                "proxy",
 		"/AppShield/login":                      "gate",
-		"/nhl-auth/check":                       "gate",
+		"/nhl-auth/check":                       "proxy",
 		"/AppShield/oidc/auth":                  "broker",
 		"/.well-known/oauth-protected-resource": "broker",
 		"/whatever":                             "proxy",
@@ -347,37 +347,6 @@ func TestRoutesDispatchToTheirHandlers(t *testing.T) {
 		rt.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
 		if seen != want {
 			t.Errorf("%s dispatched to %q, want %q", path, seen, want)
-		}
-	}
-}
-
-// The pre-4.0 paths are served in place: same handler, rewritten path, no
-// redirect, so an OIDC callback or a POST keeps its method and body.
-func TestLegacyPathsAreRewrittenInPlace(t *testing.T) {
-	var gotPath, gotMethod string
-	gate := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotMethod = r.URL.Path, r.Method
-	})
-	rt := newRouter(t, cfg(t, nil), Deps{Gate: gate})
-
-	for old, want := range map[string]string{
-		"/nhl-auth/login":              "/AppShield/login",
-		"/nhl-auth/logout":             "/AppShield/logout",
-		"/nhl-auth/logged-out":         "/AppShield/logged-out",
-		"/nhl-auth/sessions/revoke":    "/AppShield/sessions/revoke",
-		"/nhl-auth/oidc/login":         "/AppShield/sso/login",
-		"/nhl-auth/oidc/callback":      "/AppShield/sso/callback",
-		"/nhl-auth/backchannel-logout": "/AppShield/sso/backchannel-logout",
-		"/nhl-auth/unknown":            "/nhl-auth/unknown", // reserved, not rewritten
-	} {
-		gotPath, gotMethod = "", ""
-		rec := httptest.NewRecorder()
-		rt.ServeHTTP(rec, httptest.NewRequest("POST", old+"?code=x", nil))
-		if gotPath != want || gotMethod != "POST" {
-			t.Errorf("%s reached the gate as %s %q, want POST %q", old, gotMethod, gotPath, want)
-		}
-		if rec.Code >= 300 && rec.Code < 400 {
-			t.Errorf("%s answered with a redirect (%d)", old, rec.Code)
 		}
 	}
 }

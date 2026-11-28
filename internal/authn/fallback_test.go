@@ -17,9 +17,9 @@ func (f *fakeSSO) Available(*http.Request) bool { return f.up }
 
 func fallbackGate(t *testing.T, sso *fakeSSO) *Gate {
 	g := newGate(t, map[string]string{
-		"OIDC_REGISTRAR_URL": "http://reg:9092",
-		"USER":               "admin",
-		"PASSWORD":           "pw",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com",
+		"USER":     "admin",
+		"PASSWORD": "pw",
 	})
 	g.SSO = sso
 	return g
@@ -107,7 +107,7 @@ func TestFallbackWrongPasswordIsRejected(t *testing.T) {
 
 // OIDC without a password has no fallback at all.
 func TestOIDCWithoutPasswordHasNoFallback(t *testing.T) {
-	g := newGate(t, map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"})
+	g := newGate(t, map[string]string{"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"})
 	g.SSO = &fakeSSO{up: false}
 	rec := serve(g, httptest.NewRequest("GET", "/AppShield/login", nil))
 	if rec.Code != http.StatusFound {

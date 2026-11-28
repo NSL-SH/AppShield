@@ -29,7 +29,7 @@ import (
 )
 
 // version is stamped at build time with -ldflags "-X main.version=...".
-var version = "4.2.0"
+var version = "5.0.0"
 
 // sessionSweep reclaims memory held by sessions nobody returns for. Lookups
 // also expire lazily, so this is housekeeping rather than enforcement.
@@ -218,14 +218,9 @@ func banner(c *config.Config, accounts *users.File) {
 	}
 	log.Printf("  trusted proxies %s", c.TrustedProxies)
 	if c.Mode == config.AuthOIDC {
-		switch c.OIDCSource {
-		case config.OIDCRegistrar:
-			log.Printf("  registrar       %s", c.RegistrarURL)
-		case config.OIDCStatic:
-			log.Printf("  issuer          %s (client %s)", c.IssuerURL, c.ClientID)
-			if c.InternalIssuerURL != "" {
-				log.Printf("  back-channel    %s", c.InternalIssuerURL)
-			}
+		log.Printf("  issuer          %s (client %s)", c.IssuerURL, c.ClientID)
+		if c.InternalIssuerURL != "" {
+			log.Printf("  back-channel    %s", c.InternalIssuerURL)
 		}
 		log.Printf("  scopes          %v", c.Scopes)
 		if c.PasswordFallback {

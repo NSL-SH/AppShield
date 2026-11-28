@@ -58,6 +58,10 @@ type fakeOP struct {
 	down      atomic.Bool
 	sawPKCE   atomic.Bool
 	tokenHits atomic.Int32
+	// discoveries counts discovery requests (ensure and the liveness probe);
+	// failNext makes the next one answer 500.
+	discoveries atomic.Int32
+	failNext    atomic.Bool
 }
 
 func (op *fakeOP) issuer() string {
@@ -118,6 +122,13 @@ func newFakeOP(t *testing.T) *fakeOP {
 	})
 
 	op.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/openid-configuration" {
+			op.discoveries.Add(1)
+			if op.failNext.CompareAndSwap(true, false) {
+				http.Error(w, "the OP is broken", http.StatusInternalServerError)
+				return
+			}
+		}
 		if op.down.Load() {
 			http.Error(w, "no healthy upstream", http.StatusServiceUnavailable)
 			return
@@ -162,58 +173,23 @@ func writeJSON(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// fakeRegistrar answers /register the way the real one does.
-type fakeRegistrar struct {
-	*httptest.Server
-	calls    atomic.Int32
-	failNext atomic.Bool
-	respond  func() map[string]any
-	// unavailable, when set, is the body of the 503 the registrar answers
-	// while it cannot reach the OP.
-	unavailable atomic.Pointer[map[string]any]
-}
-
-func newFakeRegistrar(t *testing.T, op *fakeOP) *fakeRegistrar {
-	t.Helper()
-	reg := &fakeRegistrar{}
-	reg.respond = func() map[string]any {
-		return map[string]any{
-			"client_id":     clientID,
-			"client_secret": "test-secret",
-			"issuer_url":    op.URL,
-		}
-	}
-	reg.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/register" || r.Method != http.MethodPost {
-			http.NotFound(w, r)
-			return
-		}
-		reg.calls.Add(1)
-		if reg.failNext.CompareAndSwap(true, false) {
-			http.Error(w, "registrar is down", http.StatusInternalServerError)
-			return
-		}
-		if body := reg.unavailable.Load(); body != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(*body)
-			return
-		}
-		writeJSON(w, reg.respond())
-	}))
-	t.Cleanup(reg.Close)
-	return reg
-}
-
-func newClient(t *testing.T, reg *fakeRegistrar, extra map[string]string) (*Client, *session.Store, http.Handler) {
+// newClient builds a gate configured the way a mesh gate is: a static client
+// at op, PUBLIC_URL on the app's canonical host. When op claims a public
+// issuer it does not listen on, the internal issuer is its real address.
+func newClient(t *testing.T, op *fakeOP, extra map[string]string) (*Client, *session.Store, http.Handler) {
 	t.Helper()
 	kv := map[string]string{
-		"BACKEND_HOST":           "whoami",
-		"BACKEND_PORT":           "80",
-		"LISTEN_PORT":            "80",
-		"OIDC_REGISTRAR_URL":     reg.URL,
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "example.com",
+		"BACKEND_HOST":       "whoami",
+		"BACKEND_PORT":       "80",
+		"LISTEN_PORT":        "80",
+		"OIDC_ISSUER_URL":    op.issuer(),
+		"OIDC_CLIENT_ID":     clientID,
+		"OIDC_CLIENT_SECRET": "test-secret",
+		"APP_NAME":           "beacon",
+		"PUBLIC_URL":         "https://beacon-example.com",
+	}
+	if op.public != "" {
+		kv["OIDC_INTERNAL_ISSUER_URL"] = op.URL
 	}
 	for k, v := range extra {
 		kv[k] = v
@@ -245,8 +221,7 @@ func request(method, target string) *http.Request {
 
 func TestLoginRedirectsWithPKCEAndState(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	_, _, mux := newClient(t, reg, nil)
+	_, _, mux := newClient(t, op, nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login?redirect=%2Fdash"))
@@ -279,27 +254,31 @@ func TestLoginRedirectsWithPKCEAndState(t *testing.T) {
 	}
 }
 
-// login is the first thing that ever contacts the registrar.
-func TestRegistrationHappensOnceAndIsShared(t *testing.T) {
+// Login is the first thing that ever contacts the OP, and one discovery serves
+// every login after it.
+func TestDiscoveryHappensOnceAndIsShared(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	_, _, mux := newClient(t, reg, nil)
+	_, _, mux := newClient(t, op, nil)
+	if n := op.discoveries.Load(); n != 0 {
+		t.Fatalf("%d discovery request(s) before any login", n)
+	}
 
-	for i := 0; i < 3; i++ {
+	mux.ServeHTTP(httptest.NewRecorder(), request("GET", "/AppShield/sso/login"))
+	first := op.discoveries.Load() // discovery, then the liveness probe
+	for i := 0; i < 2; i++ {
 		mux.ServeHTTP(httptest.NewRecorder(), request("GET", "/AppShield/sso/login"))
 	}
-	if n := reg.calls.Load(); n != 1 {
-		t.Errorf("registrar was called %d times, want 1", n)
+	if n := op.discoveries.Load(); n != first {
+		t.Errorf("%d discovery requests after three logins, want %d (the first login's)", n, first)
 	}
 }
 
-// A failed registration must not be cached beyond the backoff window, or one
+// A failed discovery must not be cached beyond the backoff window, or one
 // blip poisons every later login for the life of the process.
-func TestFailedRegistrationIsRetried(t *testing.T) {
+func TestFailedDiscoveryIsRetried(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	reg.failNext.Store(true)
-	c, _, mux := newClient(t, reg, nil)
+	op.failNext.Store(true)
+	c, _, mux := newClient(t, op, nil)
 	clk := newTestClock()
 	c.now = clk.Now
 
@@ -309,7 +288,7 @@ func TestFailedRegistrationIsRetried(t *testing.T) {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
 	// The upstream error text must not reach the browser.
-	if strings.Contains(rec.Body.String(), "registrar is down") {
+	if strings.Contains(rec.Body.String(), "the OP is broken") {
 		t.Error("the upstream error was echoed to the client")
 	}
 
@@ -327,28 +306,19 @@ func TestFailedRegistrationIsRetried(t *testing.T) {
 // than to the internal address fails the test on its own.
 const publicIssuer = "https://auth-example.invalid"
 
-func newInternalOP(t *testing.T) (*fakeOP, *fakeRegistrar) {
+func newInternalOP(t *testing.T) *fakeOP {
 	t.Helper()
 	op := newFakeOP(t)
 	op.public = publicIssuer
-	reg := newFakeRegistrar(t, op)
-	reg.respond = func() map[string]any {
-		return map[string]any{
-			"client_id":           clientID,
-			"client_secret":       "test-secret",
-			"issuer_url":          publicIssuer,
-			"internal_issuer_url": op.URL,
-		}
-	}
-	return op, reg
+	return op
 }
 
 // Discovery, the code exchange and the JWKS fetch all go to the internal
 // address, while the identity and everything the browser sees stay public.
 func TestInternalIssuerKeepsTheBackChannelOnBox(t *testing.T) {
-	op, reg := newInternalOP(t)
+	op := newInternalOP(t)
 	op.idClaims = map[string]any{"sid": "sid-1"}
-	c, store, mux := newClient(t, reg, nil)
+	c, store, mux := newClient(t, op, nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
@@ -395,17 +365,9 @@ func TestInternalIssuerKeepsTheBackChannelOnBox(t *testing.T) {
 // return to the public path — and it is retried, not cached.
 func TestUnusableInternalIssuerFailsInsteadOfFallingBack(t *testing.T) {
 	op := newFakeOP(t) // public issuer == a server that WOULD answer
-	reg := newFakeRegistrar(t, op)
-	internal := "::not a url::"
-	reg.respond = func() map[string]any {
-		return map[string]any{
-			"client_id":           clientID,
-			"client_secret":       "test-secret",
-			"issuer_url":          op.URL,
-			"internal_issuer_url": internal,
-		}
-	}
-	c, _, mux := newClient(t, reg, nil)
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close() // an internal address nothing listens on
+	c, _, mux := newClient(t, op, map[string]string{"OIDC_INTERNAL_ISSUER_URL": dead.URL})
 	clk := newTestClock()
 	c.now = clk.Now
 
@@ -415,7 +377,7 @@ func TestUnusableInternalIssuerFailsInsteadOfFallingBack(t *testing.T) {
 		t.Fatalf("status = %d, want 503", rec.Code)
 	}
 
-	internal = op.URL
+	c.cfg.InternalIssuerURL = op.URL
 	clk.Advance(failureBackoff)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
@@ -499,8 +461,7 @@ func TestCallbackCreatesSessionAndRedirects(t *testing.T) {
 		"groups":             []string{"admins", "staff"},
 		"sid":                "sid-1",
 	}
-	reg := newFakeRegistrar(t, op)
-	_, store, mux := newClient(t, reg, nil)
+	_, store, mux := newClient(t, op, nil)
 
 	state := startLogin(t, mux, "/dash?tab=2")
 	rec := callback(t, mux, state)
@@ -551,8 +512,7 @@ func TestClaimUserFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			op := newFakeOP(t)
 			op.idClaims = tc.claims
-			reg := newFakeRegistrar(t, op)
-			_, store, mux := newClient(t, reg, nil)
+			_, store, mux := newClient(t, op, nil)
 
 			state := startLogin(t, mux, "")
 			rec := callback(t, mux, state)
@@ -573,8 +533,7 @@ func TestClaimUserFallback(t *testing.T) {
 
 func TestCallbackRejectsUnknownState(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	_, store, mux := newClient(t, reg, nil)
+	_, store, mux := newClient(t, op, nil)
 	startLogin(t, mux, "") // register a real flow so the client is initialised
 
 	rec := callback(t, mux, "not-a-real-state")
@@ -589,8 +548,7 @@ func TestCallbackRejectsUnknownState(t *testing.T) {
 // The authorization code and its state are single use.
 func TestCallbackStateCannotBeReplayed(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, _, mux := newClient(t, reg, nil)
+	c, _, mux := newClient(t, op, nil)
 
 	state := startLogin(t, mux, "")
 	if rec := callback(t, mux, state); rec.Code != http.StatusFound {
@@ -606,8 +564,7 @@ func TestCallbackStateCannotBeReplayed(t *testing.T) {
 
 func TestCallbackPropagatesProviderError(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	_, _, mux := newClient(t, reg, nil)
+	_, _, mux := newClient(t, op, nil)
 	startLogin(t, mux, "")
 
 	rec := httptest.NewRecorder()
@@ -622,8 +579,7 @@ func TestCallbackPropagatesProviderError(t *testing.T) {
 func TestGroupDenialRefusesBeforeCreatingASession(t *testing.T) {
 	op := newFakeOP(t)
 	op.idClaims = map[string]any{"groups": []string{"guests"}}
-	reg := newFakeRegistrar(t, op)
-	_, store, mux := newClient(t, reg, map[string]string{"OIDC_REQUIRED_GROUPS": "admins"})
+	_, store, mux := newClient(t, op, map[string]string{"OIDC_REQUIRED_GROUPS": "admins"})
 
 	state := startLogin(t, mux, "")
 	rec := callback(t, mux, state)
@@ -642,8 +598,7 @@ func TestGroupDenialRefusesBeforeCreatingASession(t *testing.T) {
 func TestGroupMemberIsAdmitted(t *testing.T) {
 	op := newFakeOP(t)
 	op.idClaims = map[string]any{"groups": []string{"staff", "admins"}}
-	reg := newFakeRegistrar(t, op)
-	_, store, mux := newClient(t, reg, map[string]string{"OIDC_REQUIRED_GROUPS": "admins"})
+	_, store, mux := newClient(t, op, map[string]string{"OIDC_REQUIRED_GROUPS": "admins"})
 
 	state := startLogin(t, mux, "")
 	if rec := callback(t, mux, state); rec.Code != http.StatusFound {
@@ -658,8 +613,7 @@ func TestGroupMemberIsAdmitted(t *testing.T) {
 
 func TestEndSessionURL(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, store, mux := newClient(t, reg, nil)
+	c, store, mux := newClient(t, op, nil)
 
 	state := startLogin(t, mux, "")
 	rec := callback(t, mux, state)
@@ -695,8 +649,7 @@ func TestEndSessionURL(t *testing.T) {
 // hint names.
 func TestEndSessionURLDropsAHintTheOPCanNoLongerVerify(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, store, mux := newClient(t, reg, nil)
+	c, store, mux := newClient(t, op, nil)
 
 	state := startLogin(t, mux, "")
 	rec := callback(t, mux, state)
@@ -729,8 +682,7 @@ func TestEndSessionURLDropsAHintTheOPCanNoLongerVerify(t *testing.T) {
 // session older than the token lifetime holds exactly that.
 func TestEndSessionURLKeepsAnExpiredHint(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, _, mux := newClient(t, reg, nil)
+	c, _, mux := newClient(t, op, nil)
 	startLogin(t, mux, "") // registers, which is what gives the client its keys
 
 	expired, err := op.key.Sign("JWT", map[string]any{
@@ -755,18 +707,17 @@ func TestEndSessionURLKeepsAnExpiredHint(t *testing.T) {
 	}
 }
 
-// Logging out must never be the thing that first contacts the registrar.
-func TestEndSessionURLEmptyBeforeRegistration(t *testing.T) {
+// Logging out must never be the thing that first contacts the OP.
+func TestEndSessionURLEmptyBeforeDiscovery(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, _, _ := newClient(t, reg, nil)
+	c, _, _ := newClient(t, op, nil)
 
 	got := c.EndSessionURL(request("GET", "/AppShield/logout"), &session.Session{IDToken: "x"})
 	if got != "" {
 		t.Errorf("EndSessionURL = %q, want empty", got)
 	}
-	if reg.calls.Load() != 0 {
-		t.Error("logout triggered registration")
+	if op.discoveries.Load() != 0 {
+		t.Error("logout triggered discovery")
 	}
 }
 
@@ -787,8 +738,7 @@ func loggedIn(t *testing.T, sid string) (*fakeOP, *session.Store, http.Handler) 
 	t.Helper()
 	op := newFakeOP(t)
 	op.idClaims = map[string]any{"sid": sid}
-	reg := newFakeRegistrar(t, op)
-	_, store, mux := newClient(t, reg, nil)
+	_, store, mux := newClient(t, op, nil)
 	state := startLogin(t, mux, "")
 	if rec := callback(t, mux, state); rec.Code != http.StatusFound {
 		t.Fatalf("login failed: %d", rec.Code)
@@ -882,10 +832,9 @@ func TestBackchannelLogoutMissingTokenIsBadRequest(t *testing.T) {
 
 // Before anyone has logged in there are no keys to verify with. That is
 // retryable, so it must not look like a permanent rejection.
-func TestBackchannelLogoutBeforeRegistrationIsRetryable(t *testing.T) {
+func TestBackchannelLogoutBeforeDiscoveryIsRetryable(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	_, _, mux := newClient(t, reg, nil)
+	_, _, mux := newClient(t, op, nil)
 
 	rec := postLogoutToken(t, mux, op.signLogoutToken(t, nil))
 	if rec.Code != http.StatusServiceUnavailable {
@@ -955,71 +904,6 @@ func TestSidBearingSessionsAreMatchedBySidNotSub(t *testing.T) {
 	}
 }
 
-// An app with no REDIRECT_HOST_SUFFIXES must still register. 2.x fell back to
-// the request's own public origin, because a registrar predating the
-// callback_path contract requires a non-empty redirect_uris and rejects the
-// registration otherwise — which surfaces as "SSO is broken", not as a
-// configuration warning.
-func TestRegistrationFallsBackToRequestOriginWithNoHostSuffixes(t *testing.T) {
-	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-
-	var got registerRequest
-	reg.Server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&got)
-		writeJSON(w, reg.respond())
-	})
-
-	kv := map[string]string{
-		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OIDC_REGISTRAR_URL": reg.URL,
-		// deliberately no APP_NAME / REDIRECT_HOST_SUFFIXES
-	}
-	cfg, _, err := config.Load(func(k string) string { return kv[k] }, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	store := session.Open("", now)
-	defer store.Close()
-
-	mux := http.NewServeMux()
-	New(cfg, store, now).RegisterRoutes(mux)
-	mux.ServeHTTP(httptest.NewRecorder(), request("GET", "/AppShield/sso/login"))
-
-	if len(got.RedirectURIs) != 1 {
-		t.Fatalf("redirect_uris = %v, want exactly one derived from the request origin", got.RedirectURIs)
-	}
-	if want := "https://beacon-example.com" + CallbackPath; got.RedirectURIs[0] != want {
-		t.Errorf("redirect_uris[0] = %q, want %q", got.RedirectURIs[0], want)
-	}
-	if got.CallbackPath != CallbackPath {
-		t.Errorf("callback_path = %q", got.CallbackPath)
-	}
-}
-
-// A registrar too old to return redirect_uris must not leave the gate with an
-// empty origin set.
-func TestPre120RegistrarKeepsLocalHostSet(t *testing.T) {
-	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	reg.respond = func() map[string]any {
-		return map[string]any{
-			"client_id": clientID, "client_secret": "test-secret", "issuer_url": op.URL,
-			// no redirect_uris, as a pre-1.2.0 registrar answers
-		}
-	}
-	c, _, mux := newClient(t, reg, nil)
-
-	state := startLogin(t, mux, "")
-	if rec := callback(t, mux, state); rec.Code != http.StatusFound {
-		t.Fatalf("login failed against a pre-1.2.0 registrar: %d", rec.Code)
-	}
-	// The locally computed host set must survive, so redirect_uri stays stable.
-	if got := c.chosenOrigin(request("GET", "/")); got != "https://beacon-example.com" {
-		t.Errorf("chosenOrigin = %q, want the configured canonical origin", got)
-	}
-}
-
 // --- sign-in unavailable -------------------------------------------------
 
 func assertUnavailablePage(t *testing.T, rec *httptest.ResponseRecorder) string {
@@ -1040,69 +924,25 @@ func assertUnavailablePage(t *testing.T, rec *httptest.ResponseRecorder) string 
 	return body
 }
 
-// A box with no login method yet: the registrar cannot reach the OP and says
-// where setup is finished. The user gets that link, not a 502.
-func TestRegistrarLoginUnavailableShowsTheSetupLink(t *testing.T) {
+// A box with no login method yet runs no OP: the user gets the page that
+// says sign-in is starting up, not a 502.
+func TestUnavailableSaysStartingUp(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	reg.unavailable.Store(&map[string]any{"error": "login_unavailable", "setup_url": "https://admin-example.com/"})
-	_, _, mux := newClient(t, reg, nil)
+	op.down.Store(true)
+	_, _, mux := newClient(t, op, nil)
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
-	body := assertUnavailablePage(t, rec)
-	if !strings.Contains(body, `href="https://admin-example.com/"`) || !strings.Contains(body, "Finish setup") {
-		t.Errorf("the page does not link to the setup URL:\n%s", body)
-	}
-}
-
-func TestUnavailableWithoutSetupURLSaysStartingUp(t *testing.T) {
-	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	reg.unavailable.Store(&map[string]any{"error": "login_unavailable"})
-	_, _, mux := newClient(t, reg, nil)
-
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
-	body := assertUnavailablePage(t, rec)
-	if strings.Contains(body, "Finish setup") || !strings.Contains(body, "starting up") {
+	if body := assertUnavailablePage(t, rec); !strings.Contains(body, "starting up") {
 		t.Errorf("want the starting-up page:\n%s", body)
 	}
 }
 
-// The setup link comes from the network, so it is checked and escaped before
-// it reaches a page.
-func TestSetupURLIsValidatedAndEscaped(t *testing.T) {
-	for _, raw := range []string{
-		"javascript:alert(1)",
-		"/relative/path",
-		"https://user:pw@admin-example.com/",
-		`https://admin-example.com/"><script>alert(1)</script>`,
-	} {
-		t.Run(raw, func(t *testing.T) {
-			op := newFakeOP(t)
-			reg := newFakeRegistrar(t, op)
-			reg.unavailable.Store(&map[string]any{"error": "login_unavailable", "setup_url": raw})
-			_, _, mux := newClient(t, reg, nil)
-
-			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
-			body := assertUnavailablePage(t, rec)
-			for _, bad := range []string{"javascript:", "<script>", "user:pw", `href="/relative`} {
-				if strings.Contains(body, bad) {
-					t.Errorf("the page contains %q:\n%s", bad, body)
-				}
-			}
-		})
-	}
-}
-
-// During an outage every page load would otherwise cost a /register.
-func TestFailedRegistrationBacksOff(t *testing.T) {
+// During an outage every page load would otherwise cost a discovery request.
+func TestFailedDiscoveryBacksOff(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	reg.unavailable.Store(&map[string]any{"error": "login_unavailable"})
-	c, _, mux := newClient(t, reg, nil)
+	op.down.Store(true)
+	c, _, mux := newClient(t, op, nil)
 	clk := newTestClock()
 	c.now = clk.Now
 
@@ -1111,29 +951,28 @@ func TestFailedRegistrationBacksOff(t *testing.T) {
 		mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 		assertUnavailablePage(t, rec)
 	}
-	if n := reg.calls.Load(); n != 1 {
-		t.Errorf("registrar was called %d times inside the backoff window, want 1", n)
+	if n := op.discoveries.Load(); n != 1 {
+		t.Errorf("%d discovery requests inside the backoff window, want 1", n)
 	}
 
-	reg.unavailable.Store(nil)
+	op.down.Store(false)
 	clk.Advance(failureBackoff)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if rec.Code != http.StatusFound {
 		t.Errorf("status after the backoff = %d, want 302", rec.Code)
 	}
-	if n := reg.calls.Load(); n != 2 {
-		t.Errorf("registrar was called %d times, want 2", n)
+	if n := op.discoveries.Load(); n != 3 { // the retry's discovery and its probe
+		t.Errorf("%d discovery requests, want 3", n)
 	}
 }
 
-// A gate that registered while the OP was up must not go on sending browsers
-// to an OP that has since stopped: it shows the page, forgets the registration,
-// and registers afresh once the OP is back.
-func TestOPDownAfterRegistrationShowsThePageAndReRegisters(t *testing.T) {
+// A gate that discovered the OP while it was up must not go on sending
+// browsers to an OP that has since stopped: it shows the page, forgets the
+// registration, and discovers afresh once the OP is back.
+func TestOPDownAfterDiscoveryShowsThePageAndRediscovers(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, _, mux := newClient(t, reg, nil)
+	c, _, mux := newClient(t, op, nil)
 	clk := newTestClock()
 	c.now = clk.Now
 	startLogin(t, mux, "")
@@ -1152,9 +991,13 @@ func TestOPDownAfterRegistrationShowsThePageAndReRegisters(t *testing.T) {
 
 	op.down.Store(false)
 	clk.Advance(failureBackoff)
+	before := op.discoveries.Load()
 	startLogin(t, mux, "")
-	if n := reg.calls.Load(); n != 2 {
-		t.Errorf("registrar was called %d times, want 2 — no re-registration after recovery", n)
+	c.regMu.Lock()
+	again := c.reg != nil
+	c.regMu.Unlock()
+	if !again || op.discoveries.Load() == before {
+		t.Error("no new discovery after the OP came back")
 	}
 }
 
@@ -1162,8 +1005,7 @@ func TestOPDownAfterRegistrationShowsThePageAndReRegisters(t *testing.T) {
 // probe, not one each.
 func TestLivenessProbeIsCachedBriefly(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, _, mux := newClient(t, reg, nil)
+	c, _, mux := newClient(t, op, nil)
 	clk := newTestClock()
 	c.now = clk.Now
 	startLogin(t, mux, "")
@@ -1181,8 +1023,7 @@ func TestLivenessProbeIsCachedBriefly(t *testing.T) {
 // refreshing the callback itself would only find its state used.
 func TestCallbackFailureRefreshesToTheOriginalTarget(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	_, _, mux := newClient(t, reg, nil)
+	_, _, mux := newClient(t, op, nil)
 
 	state := startLogin(t, mux, "/dash")
 	op.down.Store(true)
@@ -1197,8 +1038,7 @@ func TestCallbackFailureRefreshesToTheOriginalTarget(t *testing.T) {
 // "Signed out" page rather than on a proxy error.
 func TestEndSessionURLEmptyWhenTheOPIsDown(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, store, mux := newClient(t, reg, nil)
+	c, store, mux := newClient(t, op, nil)
 	clk := newTestClock()
 	c.now = clk.Now
 

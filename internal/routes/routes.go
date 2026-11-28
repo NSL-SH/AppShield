@@ -3,11 +3,8 @@
 // Everything AppShield owns lives under one prefix, /AppShield/, so a backend
 // loses exactly one path segment to the gate and nothing else. Before 4.0 the
 // gate's routes were split across /nhl-auth/ (a name inherited from the
-// project's first incarnation), /login and /AppShield/ (the OAuth broker). The
-// /nhl-auth/ paths are still answered, through Legacy below, because they are
-// a wire contract: they are registered as redirect URIs at identity providers,
-// called by other services (session revocation), and linked from deployed
-// configuration.
+// project's first incarnation), /login and /AppShield/ (the OAuth broker). 4.x
+// still answered the /nhl-auth/ paths as aliases; 5.0 dropped them.
 package routes
 
 import "strings"
@@ -52,24 +49,4 @@ func IsBroker(path string) bool {
 		}
 	}
 	return false
-}
-
-// LegacyPrefix is the pre-4.0 namespace, kept as a permanent alias.
-const LegacyPrefix = "/nhl-auth/"
-
-var legacy = map[string]string{
-	"/nhl-auth/login":              Login,
-	"/nhl-auth/logout":             Logout,
-	"/nhl-auth/logged-out":         LoggedOut,
-	"/nhl-auth/sessions/revoke":    RevokeLogin,
-	"/nhl-auth/oidc/login":         SSOLogin,
-	"/nhl-auth/oidc/callback":      SSOCallback,
-	"/nhl-auth/backchannel-logout": SSOBackchannel,
-}
-
-// Legacy maps a pre-4.0 gate path to its current one. The second result is
-// false for anything that is not a known legacy route.
-func Legacy(path string) (string, bool) {
-	p, ok := legacy[path]
-	return p, ok
 }

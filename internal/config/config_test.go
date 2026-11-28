@@ -98,10 +98,10 @@ func TestModeDerivation(t *testing.T) {
 		{"password only", map[string]string{"PASSWORD": "pw"}, AuthCredentials},
 		{"explicit none", map[string]string{"AUTH_MODE": "none"}, AuthNone},
 		{"credentials", map[string]string{"USER": "admin", "PASSWORD": "pw"}, AuthCredentials},
-		{"oidc", map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"}, AuthOIDC},
+		{"oidc", map[string]string{"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"}, AuthOIDC},
 		// OIDC wins; the password becomes its fallback (TestOIDCWithPasswordIsTheFallback).
 		{"oidc beats credentials", map[string]string{
-			"OIDC_REGISTRAR_URL": "http://reg:9092", "USER": "admin", "PASSWORD": "pw",
+			"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com", "USER": "admin", "PASSWORD": "pw",
 		}, AuthOIDC},
 	}
 	for _, tc := range tests {
@@ -116,7 +116,7 @@ func TestModeDerivation(t *testing.T) {
 
 func TestOIDCWithPasswordIsTheFallback(t *testing.T) {
 	c, _ := load(t, base(map[string]string{
-		"OIDC_REGISTRAR_URL": "http://reg:9092", "USER": "admin", "PASSWORD": "pw",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com", "USER": "admin", "PASSWORD": "pw",
 	}))
 	if c.Mode != AuthOIDC || !c.PasswordFallback {
 		t.Errorf("Mode = %q PasswordFallback = %v, want OIDC with the password as fallback", c.Mode, c.PasswordFallback)
@@ -124,7 +124,7 @@ func TestOIDCWithPasswordIsTheFallback(t *testing.T) {
 	if c.FallbackSessionDuration != 12*time.Hour {
 		t.Errorf("FallbackSessionDuration = %s, want 12h", c.FallbackSessionDuration)
 	}
-	c, _ = load(t, base(map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"}))
+	c, _ = load(t, base(map[string]string{"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"}))
 	if c.PasswordFallback || c.PasswordFile != "" {
 		t.Error("OIDC alone must neither fall back nor generate a password")
 	}
@@ -141,41 +141,6 @@ func TestPasswordHashMatchesNode(t *testing.T) {
 	}
 }
 
-func TestRegistrarURLTrailingSlashesStripped(t *testing.T) {
-	c, _ := load(t, base(map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092///"}))
-	if c.RegistrarURL != "http://reg:9092" {
-		t.Errorf("RegistrarURL = %q", c.RegistrarURL)
-	}
-}
-
-func TestAppHostsAndCanonicalOrigin(t *testing.T) {
-	c, _ := load(t, base(map[string]string{
-		"APP_NAME":               "Beacon",
-		"REDIRECT_HOST_SUFFIXES": "example.com, 1-2-3-4.nip.io",
-	}))
-	if c.AppName != "beacon" {
-		t.Errorf("AppName = %q, want lowercased", c.AppName)
-	}
-	want := []string{"beacon-example.com", "beacon-1-2-3-4.nip.io"}
-	if len(c.AppHosts) != 2 || c.AppHosts[0] != want[0] || c.AppHosts[1] != want[1] {
-		t.Errorf("AppHosts = %v, want %v", c.AppHosts, want)
-	}
-	// Pinned to the FIRST host; this becomes the OAuth issuer.
-	if c.CanonicalOrigin != "https://beacon-example.com" {
-		t.Errorf("CanonicalOrigin = %q", c.CanonicalOrigin)
-	}
-}
-
-func TestAppNameFallsBackToHostname(t *testing.T) {
-	c, _, err := Load(env(base(map[string]string{"REDIRECT_HOST_SUFFIXES": "example.com"})), "MyApp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.AppName != "myapp" || c.CanonicalOrigin != "https://myapp-example.com" {
-		t.Errorf("AppName=%q CanonicalOrigin=%q", c.AppName, c.CanonicalOrigin)
-	}
-}
-
 func TestOAuthProtectedPath(t *testing.T) {
 	tests := map[string]string{
 		"https://beacon-x.example.com/mcp": "/mcp",
@@ -186,10 +151,10 @@ func TestOAuthProtectedPath(t *testing.T) {
 	for resource, want := range tests {
 		t.Run(resource, func(t *testing.T) {
 			c, _ := load(t, base(map[string]string{
-				"OAUTH_RESOURCE":         resource,
-				"OIDC_REGISTRAR_URL":     "http://reg:9092",
-				"APP_NAME":               "beacon",
-				"REDIRECT_HOST_SUFFIXES": "x.example.com",
+				"OAUTH_RESOURCE":  resource,
+				"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+				"APP_NAME":   "beacon",
+				"PUBLIC_URL": "https://beacon-x.example.com",
 			}))
 			if !c.OAuthEnabled {
 				t.Fatal("OAuthEnabled = false")
@@ -202,7 +167,7 @@ func TestOAuthProtectedPath(t *testing.T) {
 }
 
 func TestOAuthResourceValidation(t *testing.T) {
-	oidc := map[string]string{"OIDC_REGISTRAR_URL": "http://reg:9092"}
+	oidc := map[string]string{"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com"}
 	with := func(k, v string) map[string]string {
 		m := map[string]string{k: v}
 		for kk, vv := range oidc {
@@ -262,12 +227,12 @@ func TestRemovedAuthRefusesToStartUnprotected(t *testing.T) {
 }
 
 // ...but a gate that also has OIDC just gets a warning. This is the real fleet
-// case: 15 deployments set AUTH_HASH alongside OIDC_REGISTRAR_URL.
+// case: 15 deployments set AUTH_HASH alongside SSO.
 func TestRemovedAuthAlongsideOIDCOnlyWarns(t *testing.T) {
 	c, warns := load(t, base(map[string]string{
-		"AUTH_HASH":          "deadbeef",
-		"AUTH_HASH_MODE":     "env",
-		"OIDC_REGISTRAR_URL": "http://reg:9092",
+		"AUTH_HASH":       "deadbeef",
+		"AUTH_HASH_MODE":  "env",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "PUBLIC_URL": "https://myapp.example.com",
 	}))
 	if c.Mode != AuthOIDC {
 		t.Errorf("Mode = %q", c.Mode)
@@ -282,11 +247,11 @@ func TestRemovedAuthAlongsideOIDCOnlyWarns(t *testing.T) {
 
 func TestRemovedAuthWithOAuthBrokerBoots(t *testing.T) {
 	if _, _, err := Load(env(base(map[string]string{
-		"AUTH_HASH":              "deadbeef",
-		"OAUTH_RESOURCE":         "https://beacon-x.example.com/mcp",
-		"OIDC_REGISTRAR_URL":     "http://reg:9092",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "x.example.com",
+		"AUTH_HASH":       "deadbeef",
+		"OAUTH_RESOURCE":  "https://beacon-x.example.com/mcp",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+		"APP_NAME":   "beacon",
+		"PUBLIC_URL": "https://beacon-x.example.com",
 	})), "myapp"); err != nil {
 		t.Fatalf("OIDC + broker counts as authentication, should boot: %v", err)
 	}
@@ -319,7 +284,7 @@ func TestRealWorldBypassPaths(t *testing.T) {
 
 // In 2.x these compiled to a regex that outranked the gate's own routes.
 func TestBypassPathsCannotShadowReservedRoutes(t *testing.T) {
-	for _, v := range []string{"health", "nhl-auth", "AppShield", "appshield", "nhl-auth/check", "/AppShield/login/"} {
+	for _, v := range []string{"health", "AppShield", "appshield", "/AppShield/login/"} {
 		if _, err := bypassPaths(v); err == nil {
 			t.Errorf("ALLOWED_PATHS=%q must be rejected as shadowing a gate route", v)
 		}
@@ -410,4 +375,40 @@ func hasWarn(warns []string, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestAppHostsAndCanonicalOrigin(t *testing.T) {
+	c, _ := load(t, base(map[string]string{
+		"APP_NAME":   "Beacon",
+		"PUBLIC_URL": "https://beacon-example.com, https://beacon.example.com",
+	}))
+	if c.AppName != "beacon" {
+		t.Errorf("AppName = %q, want lowercased", c.AppName)
+	}
+	want := []string{"beacon-example.com", "beacon.example.com"}
+	if strings.Join(c.AppHosts, ",") != strings.Join(want, ",") {
+		t.Errorf("AppHosts = %v, want %v", c.AppHosts, want)
+	}
+	// The FIRST address; this becomes the OAuth issuer.
+	if c.CanonicalOrigin != "https://beacon-example.com" {
+		t.Errorf("CanonicalOrigin = %q", c.CanonicalOrigin)
+	}
+}
+
+func TestAppNameFallsBackToHostname(t *testing.T) {
+	c, _, err := Load(env(base(nil)), "MyApp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.AppName != "myapp" {
+		t.Errorf("AppName=%q", c.AppName)
+	}
+}
+
+// /nhl-auth/ was reserved for the pre-4.0 aliases; 5.0 dropped them, so a
+// backend may use the path again.
+func TestNhlAuthIsNoLongerReserved(t *testing.T) {
+	if _, err := bypassPaths("nhl-auth"); err != nil {
+		t.Errorf("ALLOWED_PATHS=nhl-auth: %v", err)
+	}
 }

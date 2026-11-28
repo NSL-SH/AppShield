@@ -32,33 +32,19 @@ const (
 	AuthOIDC        AuthMode = "oidc_only"
 )
 
-// OIDCSource is where the OIDC client credentials come from.
-type OIDCSource string
-
-const (
-	// OIDCRegistrar: the gate registers itself with a registrar on first login
-	// and is handed its client id, secret and issuer (zero configuration inside
-	// a Yundera mesh stack). See docs/registrar.md.
-	OIDCRegistrar OIDCSource = "registrar"
-	// OIDCStatic: the operator registered the client at the identity provider
-	// and passes its credentials in the environment.
-	OIDCStatic OIDCSource = "static"
-)
-
 // Paths the gate serves itself. A bypass rule may never shadow one of these:
 // in 2.x an ALLOWED_PATHS entry compiled to a regex that outranked the plain
 // prefix locations, so ALLOWED_PATHS=login silently sent the login page to the
 // backend. 3.0 rejects that at boot instead of misrouting at request time.
-// (/login stopped being a gate path in 4.0; the form lives at /AppShield/login.)
-var reservedPaths = []string{"health", "nhl-auth", "AppShield"}
+// (/login stopped being a gate path in 4.0; the form lives at /AppShield/login.
+// The pre-4.0 /nhl-auth/ aliases went in 5.0, and that reservation with them.)
+var reservedPaths = []string{"health", "AppShield"}
 
 // Matches nginx's own hostname validation from the 2.x entrypoint.
 var backendHostRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 var cookieNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
-// Config is fully derived at boot and never mutated afterwards, with the single
-// documented exception of the OIDC relying party's allowed-origin set, which the
-// registrar may replace on first registration (see internal/oidcrp).
+// Config is fully derived at boot and never mutated afterwards.
 type Config struct {
 	// Upstream
 	BackendHost string
@@ -94,25 +80,22 @@ type Config struct {
 	// or derived from AppName). See session.CookieNameFor.
 	CookieName string
 
-	// OIDC relying party
-	OIDCSource           OIDCSource // set only when Mode == AuthOIDC
-	RegistrarURL         string     // OIDCRegistrar
-	IssuerURL            string     // OIDCStatic
-	ClientID             string     // OIDCStatic
-	ClientSecret         string     // OIDCStatic
-	InternalIssuerURL    string     // OIDCStatic, optional
-	Scopes               []string
-	UsernameClaim        string // "" = preferred_username, then email, then sub
-	GroupsClaim          string // dotted path into the ID token, default "groups"
-	RequiredGroups       []string
-	AppName              string
-	RedirectHostSuffixes []string
-	AppHosts             []string
-	AllowedOrigins       []string
-	// CanonicalOrigin is PINNED to the first app host and never re-derived from
-	// registrar output. When the broker is enabled this becomes the OAuth
-	// issuer, baked into every token already signed and every discovery
-	// document a remote client has cached. Moving it invalidates all of them.
+	// OIDC relying party: a client the operator registered at the provider.
+	IssuerURL         string
+	ClientID          string
+	ClientSecret      string
+	InternalIssuerURL string // optional
+	Scopes            []string
+	UsernameClaim     string // "" = preferred_username, then email, then sub
+	GroupsClaim       string // dotted path into the ID token, default "groups"
+	RequiredGroups    []string
+	AppName           string
+	AppHosts          []string
+	AllowedOrigins    []string
+	// CanonicalOrigin is the first PUBLIC_URL entry. When the broker is enabled
+	// it becomes the OAuth issuer, baked into every token already signed and
+	// every discovery document a remote client has cached; moving it
+	// invalidates all of them (see broker.checkIssuerStable).
 	CanonicalOrigin string
 
 	// Forwarding headers are believed only from these peers.
@@ -215,7 +198,18 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	c.SessionsFile = def(getenv("SESSIONS_FILE"), "/data/sessions.json")
 
 	// --- OIDC relying party ---
-	c.RegistrarURL = strings.TrimRight(strings.TrimSpace(getenv("OIDC_REGISTRAR_URL")), "/")
+	// Registrar mode was removed in 5.0. An EMPTY OIDC_REGISTRAR_URL is what a
+	// 4.x store listing interpolates on a box without SSO and means nothing. A
+	// set one would leave the gate on a password nobody knows while the
+	// operator believes it is on SSO, so it refuses the boot instead.
+	if v := strings.TrimSpace(getenv("OIDC_REGISTRAR_URL")); v != "" {
+		return nil, nil, fmt.Errorf("OIDC_REGISTRAR_URL (%s) was removed in AppShield 5.0: the gate no longer "+
+			"registers itself. Register it as a client at your OpenID provider (redirect URI PUBLIC_URL + %s, "+
+			"post-logout redirect PUBLIC_URL + %s, back-channel logout %s), set OIDC_ISSUER_URL, OIDC_CLIENT_ID, "+
+			"OIDC_CLIENT_SECRET (or OIDC_CLIENT_SECRET_FILE) and PUBLIC_URL, add \"groups\" to OIDC_SCOPES if "+
+			"you use OIDC_REQUIRED_GROUPS, and remove OIDC_REGISTRAR_URL. See docs/upgrading.md",
+			v, "/AppShield/sso/callback", "/AppShield/logged-out", "/AppShield/sso/backchannel-logout")
+	}
 	c.IssuerURL = strings.TrimRight(strings.TrimSpace(getenv("OIDC_ISSUER_URL")), "/")
 	c.ClientID = strings.TrimSpace(getenv("OIDC_CLIENT_ID"))
 	if c.ClientSecret, err = secret(getenv, "OIDC_CLIENT_SECRET"); err != nil {
@@ -226,9 +220,7 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	c.GroupsClaim = def(strings.TrimSpace(getenv("OIDC_GROUPS_CLAIM")), "groups")
 	c.RequiredGroups = csv(getenv("OIDC_REQUIRED_GROUPS"), false)
 
-	// The public host set. PUBLIC_URL states it outright; without it, the
-	// registrar-mode convention derives `<app>-<suffix>` hosts from the
-	// container name, and the registrar's answer replaces that guess anyway.
+	// The public host set, stated outright by PUBLIC_URL.
 	publicURLs, err := origins(getenv("PUBLIC_URL"))
 	if err != nil {
 		return nil, nil, err
@@ -240,21 +232,11 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	} else if !cookieNameRe.MatchString(c.CookieName) {
 		return nil, nil, fmt.Errorf("SESSION_COOKIE_NAME %q is not a valid cookie name (allowed: A-Z a-z 0-9 _ -)", c.CookieName)
 	}
-	c.RedirectHostSuffixes = csv(getenv("REDIRECT_HOST_SUFFIXES"), true)
-	if len(publicURLs) > 0 {
-		for _, o := range publicURLs {
-			u, _ := url.Parse(o)
-			c.AppHosts = append(c.AppHosts, u.Host)
-		}
-		c.AllowedOrigins = publicURLs
-	} else if c.AppName != "" {
-		for _, s := range c.RedirectHostSuffixes {
-			c.AppHosts = append(c.AppHosts, strings.ToLower(c.AppName+"-"+s))
-		}
-		for _, h := range c.AppHosts {
-			c.AllowedOrigins = append(c.AllowedOrigins, "https://"+h)
-		}
+	for _, o := range publicURLs {
+		u, _ := url.Parse(o)
+		c.AppHosts = append(c.AppHosts, u.Host)
 	}
+	c.AllowedOrigins = publicURLs
 	if len(c.AllowedOrigins) > 0 {
 		c.CanonicalOrigin = c.AllowedOrigins[0]
 	}
@@ -294,8 +276,8 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		// with sed, once in JS via new URL().pathname — and the two could
 		// disagree. One derivation now, so they cannot.
 		if c.CanonicalOrigin == "" {
-			warns = append(warns, "OAUTH_RESOURCE is set but no PUBLIC_URL (or APP_NAME/REDIRECT_HOST_SUFFIXES) "+
-				"could be resolved; falling back to the resource origin as the OAuth issuer")
+			warns = append(warns, "OAUTH_RESOURCE is set but PUBLIC_URL is not; "+
+				"falling back to the resource origin as the OAuth issuer")
 			c.CanonicalOrigin = u.Scheme + "://" + u.Host
 		}
 	}
@@ -312,16 +294,8 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	// --- mode derivation. OIDC wins outright; it does not compose with
 	// USER/PASSWORD, as in 2.x. ---
 	switch {
-	case c.RegistrarURL != "" && c.IssuerURL != "":
-		return nil, warns, fmt.Errorf("OIDC_REGISTRAR_URL and OIDC_ISSUER_URL are both set; " +
-			"choose one: the registrar hands out client credentials, OIDC_ISSUER_URL means you bring your own")
-	case c.RegistrarURL != "":
-		c.Mode, c.OIDCSource = AuthOIDC, OIDCRegistrar
-		if c.ClientID != "" || c.ClientSecret != "" {
-			warns = append(warns, "OIDC_CLIENT_ID/OIDC_CLIENT_SECRET are ignored: the registrar issues the client")
-		}
 	case c.IssuerURL != "":
-		c.Mode, c.OIDCSource = AuthOIDC, OIDCStatic
+		c.Mode = AuthOIDC
 		if err := c.validateStatic(); err != nil {
 			return nil, warns, err
 		}
@@ -341,15 +315,11 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		warns = append(warns, "OIDC_CLIENT_ID/OIDC_CLIENT_SECRET are set but OIDC_ISSUER_URL is not — OIDC is off")
 	}
 
-	// Scopes. The registrar-backed provider (Dex) issues a groups claim on
-	// request, so that mode keeps asking for it; a provider of your own may
-	// reject a scope it does not know (Google does), so static mode does not.
+	// Scopes. "groups" is not a default: a provider may reject a scope it does
+	// not know (Google does). Ask for it in OIDC_SCOPES where the provider has it.
 	scopes := strings.FieldsFunc(getenv("OIDC_SCOPES"), func(r rune) bool { return r == ',' || r == ' ' })
 	if len(scopes) == 0 {
 		scopes = []string{"openid", "profile", "email"}
-		if c.OIDCSource == OIDCRegistrar {
-			scopes = append(scopes, "groups")
-		}
 	}
 	if !contains(scopes, "openid") {
 		scopes = append([]string{"openid"}, scopes...)
@@ -359,7 +329,7 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	// The broker grants tokens to the account behind a live SSO session; with
 	// no SSO there is no account, and every authorization would dead-end.
 	if c.OAuthEnabled && c.Mode != AuthOIDC {
-		return nil, warns, fmt.Errorf("OAUTH_RESOURCE requires OIDC (OIDC_ISSUER_URL or OIDC_REGISTRAR_URL): " +
+		return nil, warns, fmt.Errorf("OAUTH_RESOURCE requires OIDC (OIDC_ISSUER_URL): " +
 			"the broker issues tokens on behalf of an SSO-authenticated account")
 	}
 
@@ -371,10 +341,11 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 		{"AUTH_HASH", "removed in 3.0; machine access is now the OAuth 2.1 broker (OAUTH_RESOURCE)"},
 		{"AUTH_HASH_MODE", "removed in 3.0 along with AUTH_HASH"},
 		{"AUTH_HASH_FILE", "removed in 3.0 along with AUTH_HASH"},
-		{"CREDENTIAL_VALIDATE_URL", "removed in 2.0.8; the CasaOS bridge it delegated to is retired"},
+		{"CREDENTIAL_VALIDATE_URL", "removed in 2.0.8"},
 		{"CREDENTIAL_CACHE_TTL_SECONDS", "removed in 2.0.8"},
 		{"MCP_OAUTH_RESOURCE", "removed in 4.0; use OAUTH_RESOURCE (same value)"},
 		{"OAUTH_LEGACY_SWEEP", "removed in 4.0; delete the 2.x oauth/{AccessToken,Session,Grant,Interaction,DeviceCode} directories by hand"},
+		{"REDIRECT_HOST_SUFFIXES", "removed in 5.0 with registrar mode; PUBLIC_URL lists the gate's addresses"},
 	}
 	sawRemovedAuth := false
 	for _, r := range removed {
@@ -389,7 +360,7 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	if sawRemovedAuth && c.Mode == AuthNone && !c.OAuthEnabled {
 		return nil, warns, fmt.Errorf(
 			"refusing to start unprotected: the only authentication configured (AUTH_HASH and/or " +
-				"CREDENTIAL_VALIDATE_URL) has been removed. Configure OIDC_REGISTRAR_URL, USER+PASSWORD, " +
+				"CREDENTIAL_VALIDATE_URL) has been removed. Configure OIDC_ISSUER_URL, USER+PASSWORD, " +
 				"or OAUTH_RESOURCE")
 	}
 
@@ -405,8 +376,8 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	}
 	// Fail closed. A gate with nothing configured used to proxy everything,
 	// which is how a store app installed where its platform provides no SSO
-	// (the OIDC_REGISTRAR_URL it interpolates comes out empty) would have
-	// ended up on the internet unprotected. It now gets a generated password
+	// (the OIDC_* it interpolates come out empty) would have ended up on the
+	// internet unprotected. It now gets a generated password
 	// instead; running open takes an explicit AUTH_MODE=none.
 	if c.Mode == AuthNone {
 		if authMode == "none" {

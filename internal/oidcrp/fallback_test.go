@@ -10,10 +10,9 @@ import (
 // where the login was going; without one it does not mention a password.
 func TestUnavailablePageOffersTheFallbackPassword(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	reg.unavailable.Store(&map[string]any{"error": "login_unavailable"})
+	op.down.Store(true)
 
-	_, _, mux := newClient(t, reg, map[string]string{"PASSWORD": "pw"})
+	_, _, mux := newClient(t, op, map[string]string{"PASSWORD": "pw"})
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login?redirect=%2Fdash%3Fa%3D1"))
 	body := assertUnavailablePage(t, rec)
@@ -21,7 +20,7 @@ func TestUnavailablePageOffersTheFallbackPassword(t *testing.T) {
 		t.Errorf("want a password link back to the target:\n%s", body)
 	}
 
-	_, _, mux = newClient(t, reg, nil)
+	_, _, mux = newClient(t, op, nil)
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login"))
 	if body := assertUnavailablePage(t, rec); strings.Contains(body, "app password") {
@@ -32,9 +31,8 @@ func TestUnavailablePageOffersTheFallbackPassword(t *testing.T) {
 // A foreign redirect target never reaches the password link.
 func TestFallbackLinkKeepsRedirectsOnSite(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	reg.unavailable.Store(&map[string]any{"error": "login_unavailable"})
-	_, _, mux := newClient(t, reg, map[string]string{"PASSWORD": "pw"})
+	op.down.Store(true)
+	_, _, mux := newClient(t, op, map[string]string{"PASSWORD": "pw"})
 
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, request("GET", "/AppShield/sso/login?redirect=https%3A%2F%2Fevil.example%2F"))
@@ -48,24 +46,23 @@ func TestFallbackLinkKeepsRedirectsOnSite(t *testing.T) {
 
 func TestAvailable(t *testing.T) {
 	op := newFakeOP(t)
-	reg := newFakeRegistrar(t, op)
-	c, _, _ := newClient(t, reg, nil)
+	c, _, _ := newClient(t, op, nil)
 	clk := newTestClock()
 	c.now = clk.Now
 
 	if !c.Available(request("GET", "/AppShield/login")) {
-		t.Error("registrar and OP are up, want available")
+		t.Error("the OP is up, want available")
 	}
 	op.down.Store(true)
 	clk.Advance(probeTTL + 1)
 	if c.Available(request("GET", "/AppShield/login")) {
 		t.Error("the OP is down, want unavailable")
 	}
-	reg.failNext.Store(true)
+	op.failNext.Store(true)
 	op.down.Store(false)
 	clk.Advance(failureBackoff)
 	if c.Available(request("GET", "/AppShield/login")) {
-		t.Error("the registrar failed, want unavailable")
+		t.Error("discovery failed, want unavailable")
 	}
 	clk.Advance(failureBackoff)
 	if !c.Available(request("GET", "/AppShield/login")) {

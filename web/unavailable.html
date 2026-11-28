@@ -133,21 +133,10 @@
                 <path d="M32 25.5 V32 L36.5 35" stroke="#fff" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
         </div>
-{{if .SetupURL}}
-        <h1>This box isn't set up yet</h1>
-        <div class="error-code">HTTP 503 · Service Unavailable</div>
-
-        <p>Sign-in becomes available once setup is finished.</p>
-
-        <a class="button" href="{{.SetupURL}}">Finish setup</a>
-
-        <p class="note">This page checks again every 15 seconds.</p>
-{{else}}
         <h1>Sign-in is starting up</h1>
         <div class="error-code">HTTP 503 · Service Unavailable</div>
 
         <p>The sign-in service is not answering yet. This page will retry automatically.</p>
-{{end}}
 {{if .PasswordURL}}
         <p class="note">Can't wait? This app also has a password for when sign-in is down.</p>
         <a class="button" href="{{.PasswordURL}}">Sign in with the app password</a>

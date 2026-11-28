@@ -36,7 +36,7 @@ RUN mkdir -p /stage/data /stage/tmp && chmod 700 /stage/data /stage/tmp
 
 FROM scratch
 
-# CA roots for outbound TLS to the OIDC registrar and provider.
+# CA roots for outbound TLS to the OIDC provider.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 # The Go resolver reads these; without nsswitch.conf it can skip /etc/hosts.
 COPY --from=build /etc/nsswitch.conf /etc/nsswitch.conf

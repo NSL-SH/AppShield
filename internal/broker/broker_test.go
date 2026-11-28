@@ -41,15 +41,15 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	dir := t.TempDir()
 	kv := map[string]string{
-		"BACKEND_HOST":           "whoami",
-		"BACKEND_PORT":           "80",
-		"LISTEN_PORT":            "80",
-		"OIDC_REGISTRAR_URL":     "http://reg:9092",
-		"APP_NAME":               "beacon",
-		"REDIRECT_HOST_SUFFIXES": "example.com",
-		"OAUTH_RESOURCE":         resource,
-		"OAUTH_SCOPE":            "mcp",
-		"OAUTH_DATA_DIR":         dir,
+		"BACKEND_HOST":    "whoami",
+		"BACKEND_PORT":    "80",
+		"LISTEN_PORT":     "80",
+		"OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
+		"APP_NAME":       "beacon",
+		"PUBLIC_URL":     "https://beacon-example.com",
+		"OAUTH_RESOURCE": resource,
+		"OAUTH_SCOPE":    "mcp",
+		"OAUTH_DATA_DIR": dir,
 	}
 	cfg, _, err := config.Load(func(k string) string { return kv[k] }, "beacon")
 	if err != nil {
@@ -321,8 +321,8 @@ func TestCorruptKeyRefusesToStart(t *testing.T) {
 	}
 	kv := map[string]string{
 		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092", "APP_NAME": "beacon",
-		"REDIRECT_HOST_SUFFIXES": "example.com", "OAUTH_DATA_DIR": h.dir,
+		"OAUTH_RESOURCE": resource, "OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "APP_NAME": "beacon",
+		"PUBLIC_URL": "https://beacon-example.com", "OAUTH_DATA_DIR": h.dir,
 	}
 	cfg, _, _ := config.Load(func(k string) string { return kv[k] }, "beacon")
 	if _, err := New(cfg, h.sessions, time.Now); err == nil {
@@ -339,8 +339,8 @@ func TestExistingKeyIsReused(t *testing.T) {
 	}
 	kv := map[string]string{
 		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092", "APP_NAME": "beacon",
-		"REDIRECT_HOST_SUFFIXES": "example.com", "OAUTH_DATA_DIR": h.dir,
+		"OAUTH_RESOURCE": resource, "OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "APP_NAME": "beacon",
+		"PUBLIC_URL": "https://beacon-example.com", "OAUTH_DATA_DIR": h.dir,
 	}
 	cfg, _, _ := config.Load(func(k string) string { return kv[k] }, "beacon")
 	s2, err := New(cfg, h.sessions, time.Now)
@@ -361,8 +361,8 @@ func TestIssuerChangeRefusesToStart(t *testing.T) {
 	h := newHarness(t)
 	kv := map[string]string{
 		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092", "APP_NAME": "renamed",
-		"REDIRECT_HOST_SUFFIXES": "example.com", "OAUTH_DATA_DIR": h.dir,
+		"OAUTH_RESOURCE": resource, "OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s", "APP_NAME": "renamed",
+		"PUBLIC_URL": "https://renamed-example.com", "OAUTH_DATA_DIR": h.dir,
 	}
 	cfg, _, _ := config.Load(func(k string) string { return kv[k] }, "renamed")
 	_, err := New(cfg, h.sessions, time.Now)
@@ -381,7 +381,7 @@ func TestIssuerKeptWhileStillAnOrigin(t *testing.T) {
 	h := newHarness(t) // records https://beacon-example.com
 	kv := map[string]string{
 		"BACKEND_HOST": "whoami", "BACKEND_PORT": "80", "LISTEN_PORT": "80",
-		"OAUTH_RESOURCE": resource, "OIDC_REGISTRAR_URL": "http://reg:9092",
+		"OAUTH_RESOURCE": resource, "OIDC_ISSUER_URL": "https://auth.example.com", "OIDC_CLIENT_ID": "gate", "OIDC_CLIENT_SECRET": "s",
 		"PUBLIC_URL":     "https://beacon.example.com,https://beacon-example.com",
 		"OAUTH_DATA_DIR": h.dir,
 	}

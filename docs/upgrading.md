@@ -1,5 +1,65 @@
 # Upgrading
 
+## 4.x → 5.0
+
+5.0 removes **registrar mode**. A gate gets its OIDC client only from the environment now, like
+any relying party. Nothing else changes: password mode, static OIDC, `OIDC_INTERNAL_ISSUER_URL`,
+back-channel logout, the fallback password, the "Sign-in is starting up" page and the OAuth
+broker behave as in 4.2, and sessions carry over.
+
+### Registrar mode is gone
+
+A non-empty `OIDC_REGISTRAR_URL` **refuses the boot**, with a message saying what to set. (A
+refusal rather than a warning: the gate would otherwise fall back to a password nobody knows,
+while its operator believes it is on SSO.) An empty one, as `${OIDC_REGISTRAR_URL:-}` comes out
+on a box without SSO, is ignored.
+
+To migrate a gate, register it as a confidential client at the provider, once per gate:
+
+| Field | Value |
+|---|---|
+| Redirect URIs | each public origin + `/AppShield/sso/callback` |
+| Post-logout redirect URIs | each origin + `/AppShield/logged-out` |
+| Back-channel logout URI | an address the provider can POST to + `/AppShield/sso/backchannel-logout` |
+
+Then replace `OIDC_REGISTRAR_URL` with:
+
+```yaml
+      OIDC_ISSUER_URL: https://auth.example.com
+      OIDC_CLIENT_ID: myapp
+      OIDC_CLIENT_SECRET: "…"                     # or OIDC_CLIENT_SECRET_FILE
+      PUBLIC_URL: https://myapp.example.com       # every address, comma-separated; the first is canonical
+      OIDC_SCOPES: openid,profile,email,groups    # registrar mode asked for groups by default; static mode does not
+      # OIDC_INTERNAL_ISSUER_URL: http://dex:5556  # what the registrar's internal_issuer_url used to give
+```
+
+- **`groups` is no longer requested by default.** Registrar mode added it. A gate with
+  `OIDC_REQUIRED_GROUPS` needs it in `OIDC_SCOPES`, or every login is refused (the boot log warns).
+- **Redirect hosts come from `PUBLIC_URL` alone.** The registrar's list of hosts used to replace
+  the configured ones; now a request on a host that is not in `PUBLIC_URL` is sent through the
+  first one.
+- **The "This box isn't set up yet" variant of the unavailable page is gone.** Its setup link came
+  from the registrar. The "Sign-in is starting up" page remains.
+- On a Yundera/NSL.SH box nothing has to be done by hand: Maison registers a client for each store
+  app over the auth stack's DCR endpoint and writes the four variables into the app's env, and
+  the mesh template does the same for its own gates.
+
+### `/nhl-auth/` aliases removed
+
+The pre-4.0 paths (`/nhl-auth/login`, `/nhl-auth/oidc/callback`, `/nhl-auth/backchannel-logout`,
+…) are no longer answered. They now go to the backend like any other path, behind
+authentication. Update any redirect URI still registered at a provider under `/nhl-auth/`, and any
+service still calling `/nhl-auth/sessions/revoke`, to the `/AppShield/` names in the 3.x → 4.0
+table below. `ALLOWED_PATHS=nhl-auth` is accepted again.
+
+### Other removals
+
+- `REDIRECT_HOST_SUFFIXES` (and the `<APP_NAME>-<suffix>` hosts it derived) only warns now. List
+  the addresses in `PUBLIC_URL`. `APP_NAME` stays: it names the session cookie and is the `aud`
+  of identity assertions.
+- The CasaOS mentions in messages are gone. `CREDENTIAL_VALIDATE_URL` still warns, and still
+  refuses the boot when it was the only authentication.
+
 ## 4.1 → 4.2
 
 No change is required, and nobody is logged out.
@@ -55,9 +115,8 @@ without OIDC no longer boots (see "Behaviour changes" below). Check the boot log
 | `/nhl-auth/oidc/callback` | `/AppShield/sso/callback` |
 | `/nhl-auth/backchannel-logout` | `/AppShield/sso/backchannel-logout` |
 
-**Every `/nhl-auth/` path keeps working** as a permanent alias. It is served in place, not
-redirected, so you don't have to update a redirect URI registered at a provider or a service
-that calls the revocation API. Use the new names in new configuration.
+In 4.x every `/nhl-auth/` path kept working as an alias, served in place. 5.0 removed the
+aliases.
 
 In registrar mode the gate now registers the new callback and logout paths, and the registrar
 updates the existing client. If that update fails, the provider still holds the old URIs, and

@@ -34,14 +34,3 @@ func TestGateRoutesAreUnderThePrefixAndNotTheBroker(t *testing.T) {
 		}
 	}
 }
-
-func TestLegacyTargetsAreGateRoutes(t *testing.T) {
-	for old, cur := range legacy {
-		if !strings.HasPrefix(old, LegacyPrefix) || !strings.HasPrefix(cur, Prefix) {
-			t.Errorf("%s -> %s", old, cur)
-		}
-	}
-	if _, ok := Legacy("/nhl-auth/check"); ok {
-		t.Error("an unknown legacy path must not be rewritten")
-	}
-}
