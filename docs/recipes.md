@@ -17,7 +17,7 @@ The smallest useful gate. There's no TLS, so keep it on a network you trust.
 ```yaml
 services:
   gate:
-    image: ghcr.io/nsl-sh/appshield:5.1.0
+    image: ghcr.io/nsl-sh/appshield:5.1.1
     ports: ["8080:80"]                 # the only published port
     environment:
       BACKEND_HOST: app
@@ -50,7 +50,7 @@ services:
     ports: ["80:80", "443:443"]
     volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy-data:/data"]
   gate:
-    image: ghcr.io/nsl-sh/appshield:5.1.0
+    image: ghcr.io/nsl-sh/appshield:5.1.1
     environment:
       BACKEND_HOST: app
       BACKEND_PORT: "80"
@@ -68,7 +68,7 @@ volumes:
 ```yaml
 services:
   gate:
-    image: ghcr.io/nsl-sh/appshield:5.1.0
+    image: ghcr.io/nsl-sh/appshield:5.1.1
     environment:
       BACKEND_HOST: app
       BACKEND_PORT: "80"

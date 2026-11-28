@@ -29,7 +29,7 @@ import (
 )
 
 // version is stamped at build time with -ldflags "-X main.version=...".
-var version = "5.1.0"
+var version = "5.1.1"
 
 // sessionSweep reclaims memory held by sessions nobody returns for. Lookups
 // also expire lazily, so this is housekeeping rather than enforcement.

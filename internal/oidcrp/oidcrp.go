@@ -718,12 +718,17 @@ func (c *Client) hintUsable(ctx context.Context, reg *registration, rawIDToken s
 func (c *Client) handleBackchannelLogout(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 
-	c.regMu.Lock()
-	reg := c.reg
-	c.regMu.Unlock()
-	if reg == nil {
-		// Nobody has logged in here yet, so we have no keys to verify with.
-		// Retryable, so say so rather than failing permanently.
+	// Discover now if this gate has not yet. Discovery is lazy (the first login
+	// triggers it), but sessions persist across restarts: a gate restarted since
+	// its last login can hold live sessions and still have no keys, and an OP
+	// does not retry a rejected logout token, so answering 503 here would leave
+	// those sessions alive through a sign-out. This is a server-to-server call
+	// from the OP itself, so it is safe to contact the OP while handling it.
+	reg, err := c.ensure(r.Context())
+	if err != nil {
+		// The OP is unreachable for discovery: retryable, so say so rather than
+		// failing permanently.
+		log.Printf("[oidc] back-channel logout: cannot verify without discovery: %v", err)
 		http.Error(w, "temporarily_unavailable", http.StatusServiceUnavailable)
 		return
 	}

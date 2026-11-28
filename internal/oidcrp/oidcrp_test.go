@@ -835,13 +835,30 @@ func TestBackchannelLogoutMissingTokenIsBadRequest(t *testing.T) {
 	}
 }
 
-// Before anyone has logged in there are no keys to verify with. That is
-// retryable, so it must not look like a permanent rejection.
-func TestBackchannelLogoutBeforeDiscoveryIsRetryable(t *testing.T) {
+// A gate restarted since its last login has no keys yet but may hold persisted
+// sessions: the logout token makes it discover, then it is verified as usual.
+func TestBackchannelLogoutBeforeDiscoveryDiscovers(t *testing.T) {
 	op := newFakeOP(t)
 	_, _, mux := newClient(t, op, nil)
 
 	rec := postLogoutToken(t, mux, op.signLogoutToken(t, nil))
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if op.discoveries.Load() == 0 {
+		t.Error("the logout token did not trigger discovery")
+	}
+}
+
+// With the OP unreachable there are still no keys to verify with. That is
+// retryable, so it must not look like a permanent rejection.
+func TestBackchannelLogoutWithoutDiscoveryIsRetryable(t *testing.T) {
+	op := newFakeOP(t)
+	_, _, mux := newClient(t, op, nil)
+	token := op.signLogoutToken(t, nil)
+	op.down.Store(true)
+
+	rec := postLogoutToken(t, mux, token)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", rec.Code)
 	}

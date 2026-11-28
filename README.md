@@ -26,7 +26,7 @@ nothing in the gate depends on a platform.
 ```yaml
 services:
   myapp:                                   # the gate takes the public name
-    image: ghcr.io/nsl-sh/appshield:5.1.0
+    image: ghcr.io/nsl-sh/appshield:5.1.1
     environment:
       BACKEND_HOST: myapp-backend
       BACKEND_PORT: "8080"
