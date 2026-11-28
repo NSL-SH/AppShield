@@ -80,7 +80,7 @@ All state lives under `/data`, so a single volume covers it:
 
 | Path | Content |
 |---|---|
-| `sessions.json` | Gate sessions: password-hash binding, OIDC `sub`/`sid`/claims, ID token |
+| `sessions.json` | Gate sessions: password-hash binding, OIDC `sub`/`sid`/claims, ID token, and (5.1+) the issuer and client id that opened them |
 | `oauth/jwks.json` | Broker signing key (mode 0600). If it exists but cannot be read, the gate refuses to boot rather than rotate it. |
 | `oauth/<Model>/<id>.json` | Broker clients, refresh tokens, codes and requests, swept every 30 min |
 

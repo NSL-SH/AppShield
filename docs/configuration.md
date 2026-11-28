@@ -50,7 +50,8 @@ stopping it.
 | Variable | Default | Notes |
 |---|---|---|
 | `SESSION_DURATION_HOURS` | `720` | Lifetime of a gate session (decimals allowed) |
-| `SESSIONS_FILE` | `/data/sessions.json` | Where sessions are persisted. Mount `/data`. |
+| `SESSIONS_FILE` | `/data/sessions.json` | Where sessions are persisted. Mount `/data`. At boot, sessions whose sign-in method is no longer configured are dropped (OIDC ones without OIDC or from another issuer/client, password ones without a password or users file); see README "Sessions, sign-out and revocation". |
+| `LOGOUT_REDIRECT_URL` | — | Where the browser goes at the end of a sign-out, instead of the "Signed out" page: a 302 from `/AppShield/logged-out` (back from the provider's logout) and from `/AppShield/logout` when no provider logout happens. Typically the logout of an upstream login the provider cannot end, such as `https://local-auth.example.com/logout`. Must be an absolute `http(s)` URL with no `user:password@`; anything else refuses the boot. |
 | `SESSION_COOKIE_NAME` | `appshield_session_<8 hex>` | The cookie this gate writes. By default the suffix is derived from `APP_NAME` (the container hostname), so gates sharing a host on different ports keep separate sessions. The gate reads back its own name and any `appshield_session*` cookie whose value is one of its sessions, so a 4.1 cookie or a renamed container keeps the user signed in. Letters, digits, `_` and `-`. |
 
 ## Identity propagation

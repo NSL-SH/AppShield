@@ -122,9 +122,15 @@ func (g *Gate) sessionIdentity(r *http.Request) (identity.Identity, outcome) {
 	if !ok {
 		return identity.Identity{}, outcomeAnonymous
 	}
+	// Boot already pruned these (session.Store.Prune); checking again here
+	// keeps the rule true for any session that reaches the store another way.
+	if !g.Cfg.SessionMethods().Admits(sess) {
+		g.Sessions.Delete(sid)
+		return identity.Identity{}, outcomeAnonymous
+	}
 
 	switch {
-	case sess.OIDCSub != "" || sess.Claims != nil:
+	case sess.IsOIDC():
 		// A session minted before the gate recorded claims cannot be checked
 		// against a group requirement. Delete it so the user re-authenticates,
 		// rather than dead-ending them on a 403 they can do nothing about.
@@ -366,7 +372,7 @@ func (g *Gate) handleLogout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	wasOIDC := sess != nil && sess.OIDCSub != ""
-	g.signedOutPage(w, wasOIDC)
+	g.signedOut(w, r, wasOIDC)
 }
 
 func (g *Gate) handleLoggedOut(w http.ResponseWriter, r *http.Request) {
@@ -377,7 +383,21 @@ func (g *Gate) handleLoggedOut(w http.ResponseWriter, r *http.Request) {
 		g.Sessions.Delete(sid)
 	}
 	g.expireCookies(w, r, name)
-	g.signedOutPage(w, true)
+	g.signedOut(w, r, true)
+}
+
+// signedOut ends a sign-out that is not continuing at the OP: on the
+// LOGOUT_REDIRECT_URL when one is set, on the "Signed out" page otherwise. The
+// redirect is what lets a deployment end an upstream login the OP cannot end
+// itself (an IdP behind Dex as a connector), which would otherwise sign the
+// user straight back in on the next visit.
+func (g *Gate) signedOut(w http.ResponseWriter, r *http.Request, wasOIDC bool) {
+	if u := g.Cfg.LogoutRedirectURL; u != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, u, http.StatusFound)
+		return
+	}
+	g.signedOutPage(w, wasOIDC)
 }
 
 func (g *Gate) signedOutPage(w http.ResponseWriter, wasOIDC bool) {

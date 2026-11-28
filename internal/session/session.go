@@ -89,6 +89,72 @@ type Session struct {
 	IDToken string `json:"idToken,omitempty"`
 	// OIDCSid is the OP's session id, used to match back-channel logout tokens.
 	OIDCSid string `json:"oidcSid,omitempty"`
+	// OIDCIssuer and OIDCClientID record which client minted an OIDC session
+	// (5.1+). A session from an older file has neither, and is then held only
+	// to "OIDC is still configured": an upgrade must not log anyone out.
+	OIDCIssuer   string `json:"oidcIssuer,omitempty"`
+	OIDCClientID string `json:"oidcClientId,omitempty"`
+}
+
+// IsOIDC reports whether the session came from an OIDC login.
+func (s *Session) IsOIDC() bool { return s.OIDCSub != "" || s.Claims != nil }
+
+// Methods is the set of sign-in methods the gate currently accepts. A session
+// minted by a method that is no longer configured must stop working: when an
+// app's SSO is turned off, its OIDC sessions would otherwise stay valid for the
+// rest of their 30 days.
+type Methods struct {
+	// OIDC is on, with this client. Issuer is compared without a trailing "/".
+	OIDC     bool
+	Issuer   string
+	ClientID string
+	// Password: PASSWORD (or PASSWORD_FILE, or the generated password) is set.
+	Password bool
+	// Users: USERS_FILE is set.
+	Users bool
+}
+
+// Admits reports whether sess was minted by a method in m. It only looks at
+// the method; whether the password binding still matches is the gate's check.
+// A fallback password session under OIDC is admitted: it expires on its own
+// FALLBACK_SESSION_HOURS deadline.
+func (m Methods) Admits(sess *Session) bool {
+	switch {
+	case sess.IsOIDC():
+		if !m.OIDC {
+			return false
+		}
+		if sess.OIDCIssuer != "" && strings.TrimRight(sess.OIDCIssuer, "/") != strings.TrimRight(m.Issuer, "/") {
+			return false
+		}
+		if sess.OIDCClientID != "" && sess.OIDCClientID != m.ClientID {
+			return false
+		}
+		return true
+	case sess.PasswordHash != "" && sess.User != "":
+		return m.Users
+	case sess.PasswordHash != "":
+		return m.Password
+	}
+	return false
+}
+
+// Prune drops every session that m does not admit and reports how many went,
+// by kind. Run at boot, right after Open: the configuration only changes
+// across a restart.
+func (s *Store) Prune(m Methods) (oidc, password int) {
+	s.Revoke(func(_ string, sess *Session) bool {
+		if m.Admits(sess) {
+			return false
+		}
+		if sess.IsOIDC() {
+			oidc++
+		} else {
+			password++
+		}
+		return true
+	})
+	return oidc, password
 }
 
 func (s *Session) expired(nowMS int64) bool { return s.Expires < nowMS }

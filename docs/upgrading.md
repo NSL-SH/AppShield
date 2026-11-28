@@ -1,5 +1,21 @@
 # Upgrading
 
+## 5.0 → 5.1
+
+Nothing is required. Sessions carry over, and every 5.0 configuration boots unchanged.
+
+- **`LOGOUT_REDIRECT_URL`** (new, optional) sends the browser to a URL of your choice at the end
+  of a sign-out instead of the "Signed out" page, typically the logout of an upstream login
+  behind your provider (`https://local-auth.example.com/logout`). An invalid value refuses the
+  boot.
+- **Sessions follow the configured sign-in methods.** At boot the gate drops sessions whose method
+  is gone: OIDC sessions when OIDC is no longer configured, password sessions when no password or
+  users file is. 5.0 already refused such password sessions at their next request; OIDC sessions
+  used to keep working after SSO was turned off, and no longer do. New OIDC sessions record their
+  issuer and client id, and lose their validity if either changes. Sessions written by 5.0 record
+  neither and are kept while OIDC stays on, so the upgrade itself signs nobody out. The boot log
+  has one new line, `[session] dropped N session(s) …`.
+
 ## 4.x → 5.0
 
 5.0 removes **registrar mode**. A gate gets its OIDC client only from the environment now, like

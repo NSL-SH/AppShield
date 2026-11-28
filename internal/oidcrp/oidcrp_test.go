@@ -461,7 +461,7 @@ func TestCallbackCreatesSessionAndRedirects(t *testing.T) {
 		"groups":             []string{"admins", "staff"},
 		"sid":                "sid-1",
 	}
-	_, store, mux := newClient(t, op, nil)
+	client, store, mux := newClient(t, op, nil)
 
 	state := startLogin(t, mux, "/dash?tab=2")
 	rec := callback(t, mux, state)
@@ -495,6 +495,11 @@ func TestCallbackCreatesSessionAndRedirects(t *testing.T) {
 	if sess.Claims == nil || sess.Claims.User != "alice" || sess.Claims.Email != "alice@example.com" ||
 		sess.Claims.Name != "Alice Example" || len(sess.Claims.Groups) != 2 {
 		t.Errorf("claims = %+v", sess.Claims)
+	}
+	// 5.1: the session records its client, so a change of client or of
+	// provider ends it (session.Methods).
+	if sess.OIDCIssuer != client.cfg.IssuerURL || sess.OIDCClientID != client.cfg.ClientID || sess.OIDCClientID == "" {
+		t.Errorf("recorded client = %q/%q, want %q/%q", sess.OIDCIssuer, sess.OIDCClientID, client.cfg.IssuerURL, client.cfg.ClientID)
 	}
 }
 

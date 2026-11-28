@@ -26,7 +26,7 @@ nothing in the gate depends on a platform.
 ```yaml
 services:
   myapp:                                   # the gate takes the public name
-    image: ghcr.io/nsl-sh/appshield:5.0.0
+    image: ghcr.io/nsl-sh/appshield:5.1.0
     environment:
       BACKEND_HOST: myapp-backend
       BACKEND_PORT: "8080"
@@ -218,6 +218,15 @@ Bypassed requests still have every identity header stripped. Paths under `/AppSh
   when the request arrived over HTTPS. Its lifetime is `SESSION_DURATION_HOURS` (720 by default).
   Sessions persist to `/data/sessions.json`. Changing `PASSWORD` kills every `PASSWORD`
   session, and changing or removing a `USERS_FILE` entry kills that user's.
+- **Sessions follow the sign-in methods:** at boot the gate drops every persisted session whose
+  sign-in method is no longer configured, and logs how many in one line. OIDC sessions go when
+  OIDC is not configured (an app whose SSO was turned off restarts without `OIDC_*`, and nobody
+  stays signed in through it), or when they were opened through a different
+  `OIDC_ISSUER_URL` or `OIDC_CLIENT_ID`. `PASSWORD` sessions go when no password is set (nor
+  generated), and `USERS_FILE` sessions when there is no users file. A fallback-password session
+  under OIDC + `PASSWORD` stays and expires after `FALLBACK_SESSION_HOURS`, as before. The issuer
+  and client are recorded on OIDC sessions from 5.1 on; a session opened by 5.0 records neither,
+  so it is only held to "OIDC is still configured", and upgrading signs nobody out.
 - **Sign-out:** `/AppShield/logout` ends the gate session. If the provider advertises an
   `end_session_endpoint`, the browser is sent there too, so the provider session ends as well,
   and it comes back to `/AppShield/logged-out`. If the session's ID token no longer verifies
@@ -225,6 +234,16 @@ Bypassed requests still have every identity header stripped. Paths under `/AppSh
   confirm, instead of answering with an error. Without a provider logout endpoint, the user lands
   on a "Signed out" page that says the provider session may remain. Cross-site sub-resource
   requests to logout are refused.
+- **`LOGOUT_REDIRECT_URL`:** ending the provider's session is not always enough. When the
+  provider delegates to another login (Dex with an Authelia or LDAP-portal connector), that login
+  keeps its own session, Dex cannot end it, and the next visit signs the user straight back in, so
+  sign-out looks like it does nothing. Set `LOGOUT_REDIRECT_URL` to that login's own logout, for
+  example `https://local-auth.example.com/logout`, and the gate sends the browser there (302)
+  instead of showing the "Signed out" page: on `/AppShield/logged-out` when the provider hands the
+  browser back, and on `/AppShield/logout` when the sign-out stays local (password session, no
+  `end_session_endpoint`, provider unreachable). The gate session and cookies end exactly as
+  without it. It is not reached when the provider ends the sign-out on its own confirmation page
+  (an ID token it can no longer verify: see above), since the browser never comes back.
 - **Back-channel logout:** a provider that supports Back-Channel Logout 1.0 POSTs a signed logout
   token to `/AppShield/sso/backchannel-logout`. The gate checks the signature, issuer, audience
   and event, and that there is no nonce, then ends the matching sessions: by `sid`, or by `sub`

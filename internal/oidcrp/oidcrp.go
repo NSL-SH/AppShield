@@ -495,6 +495,10 @@ func (c *Client) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Claims:  claims,
 		IDToken: rawID,
 		OIDCSid: sidClaim.Sid,
+		// Recorded so a session outlives neither a change of client nor of
+		// provider (see session.Methods).
+		OIDCIssuer:   c.cfg.IssuerURL,
+		OIDCClientID: c.cfg.ClientID,
 	}
 	id, err := c.sessions.Create(sess)
 	if err != nil {

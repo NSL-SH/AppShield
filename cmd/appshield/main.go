@@ -29,7 +29,7 @@ import (
 )
 
 // version is stamped at build time with -ldflags "-X main.version=...".
-var version = "5.0.0"
+var version = "5.1.0"
 
 // sessionSweep reclaims memory held by sessions nobody returns for. Lookups
 // also expire lazily, so this is housekeeping rather than enforcement.
@@ -82,6 +82,11 @@ func run() error {
 	}
 
 	sessions := session.Open(cfg.SessionsFile, time.Now)
+	// A session outlives neither its sign-in method nor its OIDC client: when
+	// SSO is turned off, sessions it opened must stop working.
+	droppedOIDC, droppedPassword := sessions.Prune(cfg.SessionMethods())
+	log.Printf("[session] dropped %d session(s) whose sign-in method is no longer configured (%d oidc, %d password)",
+		droppedOIDC+droppedPassword, droppedOIDC, droppedPassword)
 	defer func() {
 		if err := sessions.Close(); err != nil {
 			log.Printf("WARNING: final session flush failed: %v", err)

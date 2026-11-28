@@ -79,6 +79,11 @@ type Config struct {
 	// CookieName is the session cookie this gate writes (SESSION_COOKIE_NAME,
 	// or derived from AppName). See session.CookieNameFor.
 	CookieName string
+	// LogoutRedirectURL is LOGOUT_REDIRECT_URL: where the browser goes at the
+	// end of a sign-out instead of the "Signed out" page. Typically the logout
+	// of an upstream login that the OP cannot end (an IdP behind Dex as a
+	// connector keeps its own session). Empty = the page.
+	LogoutRedirectURL string
 
 	// OIDC relying party: a client the operator registered at the provider.
 	IssuerURL         string
@@ -196,6 +201,9 @@ func Load(getenv func(string) string, hostname string) (*Config, []string, error
 	}
 	c.SessionDuration = time.Duration(hours * float64(time.Hour))
 	c.SessionsFile = def(getenv("SESSIONS_FILE"), "/data/sessions.json")
+	if c.LogoutRedirectURL, err = logoutRedirect(getenv("LOGOUT_REDIRECT_URL")); err != nil {
+		return nil, nil, err
+	}
 
 	// --- OIDC relying party ---
 	// Registrar mode was removed in 5.0. An EMPTY OIDC_REGISTRAR_URL is what a
@@ -401,6 +409,18 @@ func (c *Config) SetPassword(pw string) {
 	c.PasswordHash = hex.EncodeToString(sum[:])
 }
 
+// SessionMethods is the set of sign-in methods sessions are held to. Call it
+// after EnsurePassword, which may set the password.
+func (c *Config) SessionMethods() session.Methods {
+	return session.Methods{
+		OIDC:     c.Mode == AuthOIDC,
+		Issuer:   c.IssuerURL,
+		ClientID: c.ClientID,
+		Password: c.Password != "",
+		Users:    c.UsersFile != "",
+	}
+}
+
 // EnsurePassword loads the generated password from PasswordFile, creating it
 // on first boot. It does nothing unless Load decided a password must be
 // generated. It returns true when the password was created just now.
@@ -499,6 +519,26 @@ func origins(v string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// logoutRedirect validates LOGOUT_REDIRECT_URL: an absolute http(s) URL with
+// no credentials in it. It is sent to every browser that signs out, so a typo
+// must refuse the boot rather than strand users on a broken page.
+func logoutRedirect(v string) (string, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Opaque != "" {
+		return "", fmt.Errorf("LOGOUT_REDIRECT_URL %q must be an absolute http(s) URL such as "+
+			"https://local-auth.example.com/logout", v)
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("LOGOUT_REDIRECT_URL must not contain credentials (user:password@): " +
+			"it is sent to every browser that signs out")
+	}
+	return u.String(), nil
 }
 
 func absHTTP(key, v string) error {
