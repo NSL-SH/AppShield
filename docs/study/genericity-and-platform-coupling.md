@@ -14,6 +14,11 @@ yet released):
 Decided: one password per app is the bare-Maison default (M3, option A). The registrar
 (mesh-auth, R1/R2) is out of scope.
 
+Superseded since: 5.0 removed registrar mode, the `/nhl-auth/` aliases and
+`REDIRECT_HOST_SUFFIXES` ([upgrading.md](../upgrading.md)). Every gate in YunderaAppStore is on
+5.1.1 static OIDC, with a client Maison registers from the app's `x-compose-app.oidc`. What this
+study says about the registrar, `OIDC_REGISTRAR_URL` or `REDIRECT_HOST_SUFFIXES` describes 4.x.
+
 ## The question
 
 AppShield began as the gate in front of every app on a Yundera box. We want it to be useful on its own.
